@@ -9,6 +9,8 @@
 #include <boost/beast/http.hpp>
 #include <boost/beast/version.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -32,9 +34,100 @@ using tcp = asio::ip::tcp;
 namespace axon {
 namespace recorder {
 
+namespace {
+
+struct CorsDecision {
+  bool allowed = true;
+  std::string allow_origin;
+  std::string message;
+};
+
+std::string lowercase_copy(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return value;
+}
+
+bool is_loopback_origin_host(const std::string& host) {
+  const std::string lower = lowercase_copy(host);
+  return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]";
+}
+
+bool parse_origin_host(const std::string& origin, std::string* host) {
+  const std::size_t scheme_end = origin.find("://");
+  if (scheme_end == std::string::npos) {
+    return false;
+  }
+  const std::string scheme = lowercase_copy(origin.substr(0, scheme_end));
+  if (scheme != "http" && scheme != "https") {
+    return false;
+  }
+
+  const std::size_t authority_start = scheme_end + 3;
+  const std::size_t authority_end = origin.find_first_of("/?#", authority_start);
+  const std::string authority = origin.substr(
+    authority_start,
+    authority_end == std::string::npos ? std::string::npos : authority_end - authority_start
+  );
+  if (authority.empty() || authority.find('@') != std::string::npos) {
+    return false;
+  }
+
+  if (authority.front() == '[') {
+    const std::size_t close = authority.find(']');
+    if (close == std::string::npos) {
+      return false;
+    }
+    *host = authority.substr(0, close + 1);
+    return true;
+  }
+
+  const std::size_t colon = authority.find(':');
+  *host = colon == std::string::npos ? authority : authority.substr(0, colon);
+  return !host->empty();
+}
+
+CorsDecision evaluate_cors_origin(const std::string& origin, bool strict_local_http) {
+  CorsDecision decision;
+  if (!strict_local_http) {
+    decision.allow_origin = origin.empty() ? "*" : origin;
+    return decision;
+  }
+
+  if (origin.empty()) {
+    return decision;
+  }
+
+  std::string host;
+  if (parse_origin_host(origin, &host) && is_loopback_origin_host(host)) {
+    decision.allow_origin = origin;
+    return decision;
+  }
+
+  decision.allowed = false;
+  decision.message = "CORS origin is not allowed in strict local HTTP mode";
+  return decision;
+}
+
+}  // namespace
+
 HttpServer::HttpServer(const std::string& host, uint16_t port)
+    : HttpServer(host, port, LocalRpcAuthConfig{}, false) {}
+
+HttpServer::HttpServer(
+  const std::string& host, uint16_t port, const LocalRpcAuthConfig& auth_config
+)
+    : HttpServer(host, port, auth_config, false) {}
+
+HttpServer::HttpServer(
+  const std::string& host, uint16_t port, const LocalRpcAuthConfig& auth_config,
+  bool strict_local_http
+)
     : host_(host)
     , port_(port)
+    , auth_config_(auth_config)
+    , strict_local_http_(strict_local_http)
     , running_(false)
     , stop_requested_(false) {}
 
@@ -61,6 +154,7 @@ bool HttpServer::start() {
     WebSocketServer::Config ws_config;
     ws_config.host = host_;
     ws_config.port = static_cast<uint16_t>(port_ + 1);  // WebSocket port = HTTP port + 1
+    ws_config.auth_token = auth_config_.token;
     ws_server_ = std::make_shared<WebSocketServer>(ws_io_context_, ws_config);
     ws_server_->start();
     ws_server_thread_ = std::thread([this]() {
@@ -261,10 +355,32 @@ void HttpServer::server_thread_func() {
         std::string response_body;
         std::string content_type = "application/json";
         int status_code = 200;
+        const std::string origin = std::string(request[http::field::origin]);
+        const auto cors_decision = evaluate_cors_origin(origin, strict_local_http_);
 
-        // Handle CORS preflight
-        if (request.method() == http::verb::options) {
+        if (!cors_decision.allowed) {
+          status_code = 403;
+          response_body =
+            nlohmann::json{{"success", false}, {"message", cors_decision.message}}.dump();
+        } else if (request.method() == http::verb::options) {
+          // Handle CORS preflight
           status_code = 204;
+        } else if (std::string(request.target()).find("/rpc/") == 0) {
+          const auto auth_result = check_rpc_auth_headers(request.base(), auth_config_);
+          if (!auth_result.authorized) {
+            status_code = auth_result.status_code;
+            response_body =
+              nlohmann::json{{"success", false}, {"message", auth_result.message}}.dump();
+          } else {
+            handle_request(
+              request.method_string(),
+              request.target(),
+              request.body(),
+              response_body,
+              content_type,
+              status_code
+            );
+          }
         } else {
           handle_request(
             request.method_string(),
@@ -276,22 +392,19 @@ void HttpServer::server_thread_func() {
           );
         }
 
-        // Reflect the request Origin back rather than using a wildcard.
-        // This allows only the actual requesting origin (e.g. the panel on port+2)
-        // while still supporting any hostname without hardcoding.
-        std::string origin = std::string(request[http::field::origin]);
-        if (origin.empty()) {
-          origin = "*";
-        }
-
         http::response<http::string_body> response{
           static_cast<http::status>(status_code), request.version()
         };
         response.set(http::field::server, "AxonRecorder/0.1.0");
         response.set(http::field::content_type, content_type);
-        response.set("Access-Control-Allow-Origin", origin);
+        if (!cors_decision.allow_origin.empty()) {
+          response.set("Access-Control-Allow-Origin", cors_decision.allow_origin);
+        }
         response.set("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        response.set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+        response.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
+        if (status_code == 401) {
+          response.set(http::field::www_authenticate, "Bearer");
+        }
         response.set("Vary", "Origin");
         response.keep_alive(request.keep_alive());
         response.body() = response_body;
@@ -417,6 +530,15 @@ void HttpServer::handle_request(
       } else if (rpc_method == "cancel_batch" && method_str == "POST") {
         AXON_LOG_DEBUG("Routing to handle_rpc_batch_cancel");
         rpc_response = handle_rpc_batch_cancel(params);
+      } else if (rpc_method == "resolved_topics" && method_str == "GET") {
+        AXON_LOG_DEBUG("Routing to handle_rpc_list_resolved_topics");
+        rpc_response = handle_rpc_list_resolved_topics(params);
+      } else if (rpc_method == "subscribe_topic" && method_str == "POST") {
+        AXON_LOG_DEBUG("Routing to handle_rpc_subscribe_topic");
+        rpc_response = handle_rpc_subscribe_topic(params);
+      } else if (rpc_method == "unsubscribe_topic" && method_str == "POST") {
+        AXON_LOG_DEBUG("Routing to handle_rpc_unsubscribe_topic");
+        rpc_response = handle_rpc_unsubscribe_topic(params);
       } else if (rpc_method == "log_levels" && method_str == "GET") {
         AXON_LOG_DEBUG("Routing to handle_rpc_get_log_levels");
         rpc_response = handle_rpc_get_log_levels(params);
@@ -453,6 +575,8 @@ void HttpServer::handle_request(
     health["version"] = axon::recorder::get_version();
     health["running"] = running_.load();
     health["state"] = callbacks_.get_state ? callbacks_.get_state() : "unknown";
+    health["security"]["strict_local_http"] = strict_local_http_;
+    health["security"]["local_rpc_auth_enabled"] = auth_config_.enabled();
     response_body = health.dump();
     content_type = "application/json";
   } else {
@@ -535,6 +659,18 @@ HttpServer::RpcResponse HttpServer::handle_rpc_batch_finish(const nlohmann::json
 
 HttpServer::RpcResponse HttpServer::handle_rpc_batch_cancel(const nlohmann::json& params) {
   return axon::recorder::handle_rpc_batch_cancel(callbacks_, params);
+}
+
+HttpServer::RpcResponse HttpServer::handle_rpc_list_resolved_topics(const nlohmann::json& params) {
+  return axon::recorder::handle_rpc_list_resolved_topics(callbacks_, params);
+}
+
+HttpServer::RpcResponse HttpServer::handle_rpc_subscribe_topic(const nlohmann::json& params) {
+  return axon::recorder::handle_rpc_subscribe_topic(callbacks_, params);
+}
+
+HttpServer::RpcResponse HttpServer::handle_rpc_unsubscribe_topic(const nlohmann::json& params) {
+  return axon::recorder::handle_rpc_unsubscribe_topic(callbacks_, params);
 }
 
 HttpServer::RpcResponse HttpServer::handle_rpc_get_log_levels(const nlohmann::json& params) {

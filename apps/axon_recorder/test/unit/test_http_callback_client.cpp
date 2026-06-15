@@ -6,10 +6,14 @@
  * Unit tests for HttpCallbackClient
  */
 
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
+#include <future>
 #include <regex>
 #include <string>
 #include <thread>
@@ -19,6 +23,75 @@
 #include "../src/http/http_callback_client.hpp"
 
 using namespace axon::recorder;
+
+namespace {
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+using tcp = asio::ip::tcp;
+
+uint16_t find_free_port() {
+  asio::io_context ioc;
+  tcp::acceptor acceptor(ioc, tcp::endpoint(asio::ip::make_address("127.0.0.1"), 0));
+  return acceptor.local_endpoint().port();
+}
+
+void run_single_response_server(
+  uint16_t port, http::status status,
+  const std::vector<std::pair<std::string, std::string>>& headers, const std::string& body,
+  std::atomic<int>& request_count, std::promise<void> ready
+) {
+  try {
+    asio::io_context ioc;
+    tcp::acceptor acceptor(ioc, tcp::endpoint(asio::ip::make_address("127.0.0.1"), port));
+    tcp::socket socket(ioc);
+    ready.set_value();
+
+    bool accepted = false;
+    boost::system::error_code accept_ec;
+    asio::steady_timer timer(ioc);
+    timer.expires_after(std::chrono::milliseconds(800));
+    acceptor.async_accept(socket, [&](const boost::system::error_code& ec) {
+      accept_ec = ec;
+      accepted = !ec;
+      timer.cancel();
+    });
+    timer.async_wait([&](const boost::system::error_code& ec) {
+      if (!ec && !accepted) {
+        acceptor.cancel();
+      }
+    });
+    ioc.run();
+    if (!accepted || accept_ec) {
+      return;
+    }
+
+    ++request_count;
+    beast::flat_buffer buffer;
+    http::request<http::string_body> request;
+    http::read(socket, buffer, request);
+
+    http::response<http::string_body> response{status, request.version()};
+    response.set(http::field::server, "test_http_callback_client");
+    for (const auto& [name, value] : headers) {
+      response.set(name, value);
+    }
+    response.body() = body;
+    response.prepare_payload();
+    http::write(socket, response);
+
+    beast::error_code ec;
+    socket.shutdown(tcp::socket::shutdown_both, ec);
+  } catch (...) {
+    try {
+      ready.set_value();
+    } catch (...) {
+    }
+  }
+}
+
+}  // namespace
 
 // ============================================================================
 // StartCallbackPayload Tests
@@ -265,6 +338,61 @@ TEST_F(HttpCallbackClientTest, ConfigWithTimeout) {
 
   auto result = client_with_config->post_start_callback(task_config, payload);
   EXPECT_TRUE(result.success);  // No URL configured, so it's a no-op
+}
+
+TEST_F(HttpCallbackClientTest, PostStartCallbackDoesNotFollowRedirects) {
+  const uint16_t target_port = find_free_port();
+  uint16_t redirect_port = find_free_port();
+  while (redirect_port == target_port) {
+    redirect_port = find_free_port();
+  }
+  std::atomic<int> target_requests{0};
+  std::atomic<int> redirect_requests{0};
+
+  std::promise<void> target_ready;
+  auto target_ready_future = target_ready.get_future();
+  std::thread target_thread(
+    run_single_response_server,
+    target_port,
+    http::status::ok,
+    std::vector<std::pair<std::string, std::string>>{},
+    "redirect target",
+    std::ref(target_requests),
+    std::move(target_ready)
+  );
+  ASSERT_EQ(target_ready_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  std::promise<void> redirect_ready;
+  auto redirect_ready_future = redirect_ready.get_future();
+  std::thread redirect_thread(
+    run_single_response_server,
+    redirect_port,
+    http::status::found,
+    std::vector<std::pair<std::string, std::string>>{
+      {"Location", "http://127.0.0.1:" + std::to_string(target_port) + "/outside-allowlist"},
+    },
+    "redirecting",
+    std::ref(redirect_requests),
+    std::move(redirect_ready)
+  );
+  ASSERT_EQ(redirect_ready_future.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+  TaskConfig config;
+  config.task_id = "task_001";
+  config.start_callback_url = "http://127.0.0.1:" + std::to_string(redirect_port) + "/start";
+
+  StartCallbackPayload payload;
+  payload.task_id = "task_001";
+  payload.status = "recording";
+
+  auto result = client_->post_start_callback(config, payload);
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.status_code, 302);
+  EXPECT_EQ(redirect_requests.load(), 1);
+
+  redirect_thread.join();
+  target_thread.join();
+  EXPECT_EQ(target_requests.load(), 0);
 }
 
 // ============================================================================
@@ -1078,6 +1206,27 @@ TEST_F(FinishCallbackPayloadTest, SidecarDisabledUsesNullPath) {
   EXPECT_TRUE(json.find("\"sidecar_generated\": false") != std::string::npos);
 }
 
+TEST_F(FinishCallbackPayloadTest, WriterPartialFailureIsExposed) {
+  FinishCallbackPayload payload;
+  payload.task_id = "task_partial";
+  payload.status = "finished";
+  payload.writer_health.state = "critical";
+  payload.writer_health.writer_stall_state = "critical";
+  payload.writer_health.writer_stall_suspected = true;
+  payload.writer_health.writer_partial_failures = 2;
+  payload.writer_health.writer_queue_overflows = 1;
+
+  std::string json = payload.to_json();
+
+  EXPECT_TRUE(json.find("\"writer_health\"") != std::string::npos);
+  EXPECT_TRUE(json.find("\"state\": \"critical\"") != std::string::npos);
+  EXPECT_TRUE(json.find("\"writer_stall_state\": \"critical\"") != std::string::npos);
+  EXPECT_TRUE(json.find("\"writer_stall_suspected\": true") != std::string::npos);
+  EXPECT_TRUE(json.find("\"writer_partial_failures\": 2") != std::string::npos);
+  EXPECT_TRUE(json.find("\"writer_queue_overflows\": 1") != std::string::npos);
+  EXPECT_TRUE(json.find("\"error\": \"writer_partial_failures=2\"") != std::string::npos);
+}
+
 TEST_F(FinishCallbackPayloadTest, MetadataEmptyFields) {
   FinishCallbackPayload payload;
   payload.task_id = "task_001";
@@ -1373,6 +1522,7 @@ TEST_F(HttpCallbackClientTest, AsyncStartCallbackWithInvalidUrl) {
 
   // Async call should not throw
   EXPECT_NO_THROW(client_->post_start_callback_async(config, payload));
+  client_->wait_for_async_callbacks();
 }
 
 TEST_F(HttpCallbackClientTest, AsyncFinishCallbackWithInvalidUrl) {
@@ -1394,6 +1544,7 @@ TEST_F(HttpCallbackClientTest, AsyncFinishCallbackWithInvalidUrl) {
 
   // Async call should not throw
   EXPECT_NO_THROW(client_->post_finish_callback_async(config, payload));
+  client_->wait_for_async_callbacks();
 }
 
 // ============================================================================

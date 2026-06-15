@@ -2,11 +2,14 @@
 //
 // SPDX-License-Identifier: MulanPSL-2.0
 
+#include <nlohmann/json.hpp>
+
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -55,6 +58,8 @@ void print_usage(const char* program_name) {
     << "  --queue-size SIZE      Message queue capacity (default: 1024)\n"
     << "  --ws-url URL           WebSocket server URL for --ws-client mode\n"
     << "  --ws-auth-token TOKEN  Authentication token for WebSocket handshake\n"
+    << "  --validate-config      Validate config and print static topic policy diagnostics, then "
+       "exit\n"
     << "  --version              Show version information\n"
     << "  --help                 Show this help message\n"
     << "\n"
@@ -104,10 +109,17 @@ void print_usage(const char* program_name) {
     << "    ws_client:\n"
     << "      url: ws://keystone:8090/rpc\n"
     << "      auth_token: \"\"\n"
+    << "      auth_token_file: \"\"\n"
     << "      reconnect_initial_delay_ms: 1000\n"
     << "      reconnect_max_delay_ms: 60000\n"
     << "      ping_interval_ms: 30000\n"
     << "      ping_timeout_ms: 10000\n"
+    << "  http_server:\n"
+    << "    auth_token_file: \"\"\n"
+    << "  security:\n"
+    << "    callback_allowlist:\n"
+    << "      allowed_hosts: []\n"
+    << "      allowed_path_prefixes: []\n"
     << "  subscriptions:\n"
     << "    - name: /camera/image\n"
     << "      message_type: sensor_msgs/msg/Image\n"
@@ -212,12 +224,15 @@ int main(int argc, char* argv[]) {
   size_t cli_queue_capacity = 0;
   bool simple_mode = false;
   bool ws_client_mode = false;
+  bool validate_config_only = false;
 
   for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--simple") == 0) {
       simple_mode = true;
     } else if (strcmp(argv[i], "--ws-client") == 0) {
       ws_client_mode = true;
+    } else if (strcmp(argv[i], "--validate-config") == 0) {
+      validate_config_only = true;
     } else if (strcmp(argv[i], "--ws-url") == 0) {
       if (i + 1 < argc) {
         cli_ws_url = argv[++i];
@@ -355,6 +370,23 @@ int main(int argc, char* argv[]) {
       config.output_file = generate_timestamp_filename();
       config.output_file_is_explicit = true;
     }
+  }
+
+  if (validate_config_only) {
+    std::string error_msg;
+    const bool valid = ConfigParser::validate(config, error_msg);
+    nlohmann::json report = {{"valid", valid}};
+    if (!valid) {
+      report["error"] = error_msg;
+    }
+    try {
+      report["topic_policy"] = ConfigParser::build_topic_policy_report(config);
+    } catch (const std::exception& e) {
+      report["topic_policy_error"] = e.what();
+    }
+
+    std::cout << report.dump(2) << std::endl;
+    return valid ? 0 : 1;
   }
 
   // Validate required arguments

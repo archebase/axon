@@ -859,6 +859,35 @@ TEST_F(MetadataInjectorTest, SidecarCompleteStructureValidation) {
   EXPECT_NE(content.find("\"message_count\": 100"), std::string::npos);
 }
 
+TEST_F(MetadataInjectorTest, WriterHealthSummaryPersistedInSidecar) {
+  MetadataInjector injector;
+  TaskConfig config;
+  config.task_id = "task_writer_health";
+  config.device_id = "robot_writer_health";
+  injector.set_task_config(config);
+  injector.set_recording_start_time(std::chrono::system_clock::now());
+
+  WriterHealthSummary summary;
+  summary.state = "critical";
+  summary.writer_stall_state = "critical";
+  summary.writer_stall_suspected = true;
+  summary.writer_partial_failures = 3;
+  summary.writer_queue_overflows = 1;
+  injector.set_writer_health_summary(summary);
+
+  auto mcap_path = create_test_mcap("test_writer_health.mcap", "writer health content");
+  ASSERT_TRUE(injector.generate_sidecar_json(mcap_path, 256));
+
+  const auto sidecar = read_json_file(injector.get_sidecar_path());
+  ASSERT_TRUE(sidecar.contains("writer_health"));
+  EXPECT_EQ(sidecar["writer_health"]["state"], "critical");
+  EXPECT_EQ(sidecar["writer_health"]["writer_stall_state"], "critical");
+  EXPECT_EQ(sidecar["writer_health"]["writer_stall_suspected"], true);
+  EXPECT_EQ(sidecar["writer_health"]["writer_partial_failures"], 3);
+  EXPECT_EQ(sidecar["writer_health"]["writer_queue_overflows"], 1);
+  EXPECT_EQ(sidecar["writer_health"]["error"], "writer_partial_failures=3");
+}
+
 TEST_F(MetadataInjectorTest, McapMetadataMatchesSidecarExceptChecksum) {
   setenv("AXON_DEVICE_MODEL", "model_mcap", 1);
   setenv("AXON_DEVICE_SERIAL", "serial_mcap", 1);

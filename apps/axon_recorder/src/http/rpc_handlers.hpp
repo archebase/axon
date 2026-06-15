@@ -54,6 +54,9 @@ using CancelRecordingCallback = std::function<bool()>;
 using PauseRecordingCallback = std::function<bool()>;
 using ResumeRecordingCallback = std::function<bool()>;
 using ClearConfigCallback = std::function<bool()>;
+using ListResolvedTopicsCallback = std::function<nlohmann::json()>;
+using SubscribeTopicCallback = std::function<bool(const nlohmann::json&, nlohmann::json&)>;
+using UnsubscribeTopicCallback = std::function<bool(const nlohmann::json&, nlohmann::json&)>;
 using GetLogLevelsCallback = std::function<nlohmann::json()>;
 using SetLogLevelsCallback = std::function<bool(const nlohmann::json&, nlohmann::json&)>;
 using QuitCallback = std::function<void()>;
@@ -92,6 +95,9 @@ struct RpcCallbacks {
   PauseRecordingCallback pause_recording;
   ResumeRecordingCallback resume_recording;
   ClearConfigCallback clear_config;
+  ListResolvedTopicsCallback list_resolved_topics;
+  SubscribeTopicCallback subscribe_topic;
+  UnsubscribeTopicCallback unsubscribe_topic;
   GetLogLevelsCallback get_log_levels;
   SetLogLevelsCallback set_log_levels;
   QuitCallback quit;
@@ -252,6 +258,34 @@ RpcResponse handle_rpc_batch_finish(const RpcCallbacks& callbacks, const nlohman
  * @return RPC response with per-task results
  */
 RpcResponse handle_rpc_batch_cancel(const RpcCallbacks& callbacks, const nlohmann::json& params);
+
+/**
+ * Handle RPC list_resolved_topics command.
+ * @param callbacks RPC callbacks to invoke
+ * @param params Request parameters (unused)
+ * @return RPC response with current pending or frozen topic set
+ */
+RpcResponse handle_rpc_list_resolved_topics(
+  const RpcCallbacks& callbacks, const nlohmann::json& params
+);
+
+/**
+ * Handle RPC subscribe_topic command.
+ * @param callbacks RPC callbacks to invoke
+ * @param params Request parameters with topic/message_type/qos
+ * @return RPC response with updated resolved topic set
+ */
+RpcResponse handle_rpc_subscribe_topic(const RpcCallbacks& callbacks, const nlohmann::json& params);
+
+/**
+ * Handle RPC unsubscribe_topic command.
+ * @param callbacks RPC callbacks to invoke
+ * @param params Request parameters with topic
+ * @return RPC response with updated resolved topic set
+ */
+RpcResponse handle_rpc_unsubscribe_topic(
+  const RpcCallbacks& callbacks, const nlohmann::json& params
+);
 
 /**
  * Handle RPC get_log_levels command.

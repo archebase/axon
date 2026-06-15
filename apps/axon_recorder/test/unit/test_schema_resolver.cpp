@@ -172,8 +172,8 @@ TEST_F(SchemaResolverTest, ResolveMessageWithDependencies) {
 
   // Should contain separator and MSG: lines for dependencies
   EXPECT_NE(result.find(std::string(80, '=')), std::string::npos);
-  EXPECT_NE(result.find("MSG: std_msgs/msg/Header"), std::string::npos);
-  EXPECT_NE(result.find("MSG: builtin_interfaces/msg/Time"), std::string::npos);
+  EXPECT_NE(result.find("MSG: std_msgs/Header"), std::string::npos);
+  EXPECT_NE(result.find("MSG: builtin_interfaces/Time"), std::string::npos);
 
   // Dependency content should be present
   EXPECT_NE(result.find("string frame_id"), std::string::npos);
@@ -188,10 +188,10 @@ TEST_F(SchemaResolverTest, ResolveDeepDependencyChain) {
   ASSERT_FALSE(result.empty());
 
   // Should contain all transitive dependencies
-  EXPECT_NE(result.find("MSG: std_msgs/msg/Header"), std::string::npos);
-  EXPECT_NE(result.find("MSG: builtin_interfaces/msg/Time"), std::string::npos);
-  EXPECT_NE(result.find("MSG: geometry_msgs/msg/Quaternion"), std::string::npos);
-  EXPECT_NE(result.find("MSG: geometry_msgs/msg/Vector3"), std::string::npos);
+  EXPECT_NE(result.find("MSG: std_msgs/Header"), std::string::npos);
+  EXPECT_NE(result.find("MSG: builtin_interfaces/Time"), std::string::npos);
+  EXPECT_NE(result.find("MSG: geometry_msgs/Quaternion"), std::string::npos);
+  EXPECT_NE(result.find("MSG: geometry_msgs/Vector3"), std::string::npos);
 }
 
 // =============================================================================
@@ -233,8 +233,8 @@ TEST_F(SchemaResolverTest, Ros1BuiltinTimeMapping) {
   std::string result = resolver.resolve("test_msgs/msg/WithTime");
   ASSERT_FALSE(result.empty());
 
-  // Should map "time" to builtin_interfaces/msg/Time
-  EXPECT_NE(result.find("MSG: builtin_interfaces/msg/Time"), std::string::npos);
+  // Should map "time" to builtin_interfaces/Time in the ros2msg dependency block.
+  EXPECT_NE(result.find("MSG: builtin_interfaces/Time"), std::string::npos);
   EXPECT_NE(result.find("int32 sec"), std::string::npos);
 }
 
@@ -251,8 +251,8 @@ TEST_F(SchemaResolverTest, Ros1BuiltinHeaderMapping) {
   std::string result = resolver.resolve("test_msgs/msg/WithHeader");
   ASSERT_FALSE(result.empty());
 
-  // Should map "Header" to std_msgs/msg/Header
-  EXPECT_NE(result.find("MSG: std_msgs/msg/Header"), std::string::npos);
+  // Should map "Header" to std_msgs/Header in the ros2msg dependency block.
+  EXPECT_NE(result.find("MSG: std_msgs/Header"), std::string::npos);
 }
 
 // =============================================================================
@@ -265,8 +265,8 @@ TEST_F(SchemaResolverTest, ResolveBareTypeInSamePackage) {
   std::string result = resolver.resolve("custom_msgs/msg/Compound");
   ASSERT_FALSE(result.empty());
 
-  // Should resolve "SubType" as "custom_msgs/msg/SubType"
-  EXPECT_NE(result.find("MSG: custom_msgs/msg/SubType"), std::string::npos);
+  // Should resolve "SubType" as "custom_msgs/SubType" in the dependency block.
+  EXPECT_NE(result.find("MSG: custom_msgs/SubType"), std::string::npos);
   EXPECT_NE(result.find("string name"), std::string::npos);
 }
 
@@ -385,7 +385,7 @@ TEST_F(SchemaResolverTest, ArrayTypeDependencyResolved) {
   ASSERT_FALSE(result.empty());
 
   // Should resolve the array element type
-  EXPECT_NE(result.find("MSG: geometry_msgs/msg/Vector3"), std::string::npos);
+  EXPECT_NE(result.find("MSG: geometry_msgs/Vector3"), std::string::npos);
 }
 
 TEST_F(SchemaResolverTest, FixedSizeArrayDependencyResolved) {
@@ -396,7 +396,7 @@ TEST_F(SchemaResolverTest, FixedSizeArrayDependencyResolved) {
   std::string result = resolver.resolve("test_msgs/msg/WithFixedArray");
   ASSERT_FALSE(result.empty());
 
-  EXPECT_NE(result.find("MSG: geometry_msgs/msg/Quaternion"), std::string::npos);
+  EXPECT_NE(result.find("MSG: geometry_msgs/Quaternion"), std::string::npos);
 }
 
 // =============================================================================
@@ -446,7 +446,7 @@ TEST_F(SchemaResolverTest, IsolatedInstallWithDependencies) {
   std::string result = resolver.resolve("pkg_a/msg/MsgA");
   ASSERT_FALSE(result.empty());
   EXPECT_NE(result.find("uint32 count"), std::string::npos);
-  EXPECT_NE(result.find("MSG: pkg_b/msg/MsgB"), std::string::npos);
+  EXPECT_NE(result.find("MSG: pkg_b/MsgB"), std::string::npos);
   EXPECT_NE(result.find("float64 data"), std::string::npos);
 }
 

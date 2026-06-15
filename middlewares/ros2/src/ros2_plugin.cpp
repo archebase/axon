@@ -374,4 +374,18 @@ std::vector<std::string> Ros2Plugin::get_subscribed_topics() const {
   return subscription_manager_->get_subscribed_topics();
 }
 
+std::string Ros2Plugin::discover_topics_json() const {
+  nlohmann::json topics = nlohmann::json::array();
+  if (!initialized_.load() || !node_) {
+    return topics.dump();
+  }
+
+  for (const auto& [topic_name, message_types] : node_->get_topic_names_and_types()) {
+    for (const auto& message_type : message_types) {
+      topics.push_back({{"topic", topic_name}, {"message_type", message_type}});
+    }
+  }
+  return nlohmann::json{{"topics", std::move(topics)}}.dump();
+}
+
 }  // namespace ros2_plugin

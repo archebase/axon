@@ -6,6 +6,7 @@
 #define AXON_RECORDER_WEBSOCKET_SESSION_HPP
 
 #include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 #include <nlohmann/json.hpp>
 
@@ -19,7 +20,10 @@
 #include <shared_mutex>
 #include <string>
 
+#include "rpc_auth.hpp"
+
 namespace beast = boost::beast;
+namespace http = beast::http;
 namespace websocket = beast::websocket;
 namespace net = boost::asio;
 
@@ -45,7 +49,7 @@ public:
    */
   WebSocketSession(
     tcp::socket&& socket, const std::string& client_id, uint32_t ping_interval_ms = 30000,
-    uint32_t ping_timeout_ms = 10000
+    uint32_t ping_timeout_ms = 10000, const LocalRpcAuthConfig& auth_config = {}
   );
 
   // Non-copyable
@@ -121,6 +125,11 @@ public:
 
 private:
   /**
+   * Read and authorize WebSocket upgrade request
+   */
+  void on_handshake_request(beast::error_code ec, std::size_t bytes_transferred);
+
+  /**
    * Perform WebSocket handshake
    */
   void on_accept(beast::error_code ec);
@@ -175,12 +184,17 @@ private:
    */
   std::string build_message(const std::string& type, const nlohmann::json& data);
 
+  void reject_handshake(int status_code, const std::string& message);
+
   websocket::stream<beast::tcp_stream> ws_;
+  beast::flat_buffer handshake_buffer_;
+  http::request<http::string_body> handshake_request_;
   beast::flat_buffer read_buffer_;
 
   std::string client_id_;
   uint32_t ping_interval_ms_;
   uint32_t ping_timeout_ms_;
+  LocalRpcAuthConfig auth_config_;
 
   net::steady_timer ping_timer_;
   std::atomic<bool> ping_pending_{false};

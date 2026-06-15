@@ -485,8 +485,10 @@ TEST_F(WorkerThreadPoolTest, MixedTopicWriterBatchingTracksPartialFailure) {
   WorkerThreadPool pool(config);
 
   std::atomic<size_t> handled{0};
+  std::atomic<size_t> batch_calls{0};
   pool.set_latency_batch_handler(
     [&](const std::vector<WorkerThreadPool::BatchMessageView>& messages) -> size_t {
+      batch_calls.fetch_add(1, std::memory_order_relaxed);
       handled.fetch_add(messages.size(), std::memory_order_relaxed);
       return 2;
     }
@@ -528,6 +530,7 @@ TEST_F(WorkerThreadPoolTest, MixedTopicWriterBatchingTracksPartialFailure) {
   EXPECT_EQ(aggregate.total_received, 4u);
   EXPECT_EQ(aggregate.total_written, 2u);
   EXPECT_EQ(aggregate.total_bytes_written, 2u);
+  EXPECT_EQ(batch_calls.load(std::memory_order_relaxed), 1u);
 
   auto stats = pool.get_writer_batch_stats();
   EXPECT_TRUE(stats.enabled);

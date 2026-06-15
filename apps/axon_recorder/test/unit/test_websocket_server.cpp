@@ -20,6 +20,7 @@
 #include "../src/http/websocket_session.hpp"
 
 namespace beast = boost::beast;
+namespace http = beast::http;
 namespace websocket = beast::websocket;
 namespace net = boost::asio;
 
@@ -49,13 +50,14 @@ protected:
     }
   }
 
-  void StartServer(uint16_t port = 0) {
+  void StartServer(uint16_t port = 0, const std::string& auth_token = "") {
     WebSocketServer::Config config;
     config.host = "127.0.0.1";
     config.port = port;
     config.max_connections = 10;
     config.ping_interval_ms = 5000;
     config.ping_timeout_ms = 2000;
+    config.auth_token = auth_token;
 
     server_ = std::make_shared<WebSocketServer>(*ioc_, config);
     ASSERT_TRUE(server_->start());
@@ -250,6 +252,76 @@ TEST_F(WebSocketServerTest, BroadcastToSubscribersDeliversMessage) {
 
   EXPECT_NE(message.find("\"type\":\"state\""), std::string::npos);
   EXPECT_NE(message.find("\"current\":\"recording\""), std::string::npos);
+}
+
+TEST_F(WebSocketServerTest, AuthenticatedServerRejectsMissingCredentials) {
+  StartServer(18093, "ws-token");
+
+  net::io_context client_ioc;
+  tcp::resolver resolver(client_ioc);
+  auto const results = resolver.resolve("127.0.0.1", "18093");
+
+  websocket::stream<tcp::socket> ws(client_ioc);
+  net::connect(ws.next_layer(), results.begin(), results.end());
+  EXPECT_THROW(ws.handshake("127.0.0.1", "/ws"), boost::system::system_error);
+}
+
+TEST_F(WebSocketServerTest, AuthenticatedServerRejectsInvalidCredentials) {
+  StartServer(18096, "ws-token");
+
+  net::io_context client_ioc;
+  tcp::resolver resolver(client_ioc);
+  auto const results = resolver.resolve("127.0.0.1", "18096");
+
+  websocket::stream<tcp::socket> ws(client_ioc);
+  ws.set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
+    req.set(http::field::authorization, "Bearer wrong-token");
+  }));
+  net::connect(ws.next_layer(), results.begin(), results.end());
+  EXPECT_THROW(ws.handshake("127.0.0.1", "/ws"), boost::system::system_error);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(server_->connection_count(), 0);
+}
+
+TEST_F(WebSocketServerTest, AuthenticatedServerAcceptsBearerToken) {
+  StartServer(18094, "ws-token");
+
+  net::io_context client_ioc;
+  tcp::resolver resolver(client_ioc);
+  auto const results = resolver.resolve("127.0.0.1", "18094");
+
+  websocket::stream<tcp::socket> ws(client_ioc);
+  ws.set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
+    req.set(http::field::authorization, "Bearer ws-token");
+  }));
+  net::connect(ws.next_layer(), results.begin(), results.end());
+  ws.handshake("127.0.0.1", "/ws");
+
+  beast::flat_buffer buffer;
+  ws.read(buffer);
+  const auto connected = beast::buffers_to_string(buffer.data());
+  EXPECT_NE(connected.find("\"type\":\"connected\""), std::string::npos);
+}
+
+TEST_F(WebSocketServerTest, AuthenticatedServerAcceptsXApiKey) {
+  StartServer(18095, "ws-token");
+
+  net::io_context client_ioc;
+  tcp::resolver resolver(client_ioc);
+  auto const results = resolver.resolve("127.0.0.1", "18095");
+
+  websocket::stream<tcp::socket> ws(client_ioc);
+  ws.set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
+    req.set("X-API-Key", "ws-token");
+  }));
+  net::connect(ws.next_layer(), results.begin(), results.end());
+  ws.handshake("127.0.0.1", "/ws");
+
+  beast::flat_buffer buffer;
+  ws.read(buffer);
+  const auto connected = beast::buffers_to_string(buffer.data());
+  EXPECT_NE(connected.find("\"type\":\"connected\""), std::string::npos);
 }
 
 // ============================================================================

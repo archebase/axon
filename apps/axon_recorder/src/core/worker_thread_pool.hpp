@@ -51,8 +51,8 @@ struct MessageItem {
   // the given bytes in. Prefer direct PooledBuffer assignment on the hot path.
   MessageItem(int64_t ts, const std::string& type, std::vector<uint8_t>&& data)
       : timestamp_ns(ts)
-      , message_type(type) {
-    raw_data = axon::memory::BufferPool::instance().acquire(data.empty() ? 1 : data.size());
+      , message_type(type)
+      , raw_data(axon::memory::BufferPool::instance().acquire(data.empty() ? 1 : data.size())) {
     raw_data.assign(data.data(), data.size());
   }
 
@@ -63,8 +63,8 @@ struct MessageItem {
       : timestamp_ns(ts)
       , publish_time_ns(pub_time)
       , receive_time_ns(recv_time)
-      , message_type(type) {
-    raw_data = axon::memory::BufferPool::instance().acquire(data.empty() ? 1 : data.size());
+      , message_type(type)
+      , raw_data(axon::memory::BufferPool::instance().acquire(data.empty() ? 1 : data.size())) {
     raw_data.assign(data.data(), data.size());
   }
 
@@ -254,8 +254,8 @@ public:
         , use_writer_batching(false)
         , writer_batch_max_messages(256)
         , writer_batch_max_bytes(8 * 1024 * 1024)
-        , writer_batch_flush_interval_ms(20)
-        , writer_queue_capacity(4096) {}
+        , writer_batch_flush_interval_ms(10)
+        , writer_queue_capacity(8192) {}
   };
 
   /**

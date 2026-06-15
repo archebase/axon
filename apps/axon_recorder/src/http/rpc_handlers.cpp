@@ -948,6 +948,121 @@ RpcResponse handle_rpc_batch_cancel(const RpcCallbacks& callbacks, const nlohman
   return handle_batch_task_action(callbacks, params, "cancel");
 }
 
+RpcResponse handle_rpc_list_resolved_topics(
+  const RpcCallbacks& callbacks, const nlohmann::json& params
+) {
+  (void)params;
+  RpcResponse response;
+  if (!callbacks.list_resolved_topics) {
+    response.success = false;
+    response.message = "List resolved topics callback not registered";
+    response.data["state"] = get_current_state(callbacks);
+    return response;
+  }
+
+  response.success = true;
+  response.message = "Resolved topics retrieved successfully";
+  response.data["state"] = get_current_state(callbacks);
+  response.data["resolved_topics"] = callbacks.list_resolved_topics();
+  return response;
+}
+
+RpcResponse handle_rpc_subscribe_topic(
+  const RpcCallbacks& callbacks, const nlohmann::json& params
+) {
+  RpcResponse response;
+  const std::string state = get_current_state(callbacks);
+  if (state != "ready") {
+    response.success = false;
+    response.message = "subscribe_topic is only allowed in READY state";
+    response.data["state"] = state;
+    return response;
+  }
+  if (!params.contains("topic") || !params["topic"].is_string() ||
+      trim_ascii(params["topic"].get<std::string>()).empty()) {
+    response.success = false;
+    response.message = "Missing required parameter: topic";
+    response.data["state"] = state;
+    return response;
+  }
+  if (params.contains("message_type") && !params["message_type"].is_string()) {
+    response.success = false;
+    response.message = "message_type must be a string";
+    response.data["state"] = state;
+    return response;
+  }
+  if (params.contains("qos") && !params["qos"].is_null() && !params["qos"].is_object()) {
+    response.success = false;
+    response.message = "qos must be an object";
+    response.data["state"] = state;
+    return response;
+  }
+  if (!callbacks.subscribe_topic) {
+    response.success = false;
+    response.message = "Subscribe topic callback not registered";
+    response.data["state"] = state;
+    return response;
+  }
+
+  nlohmann::json result = nlohmann::json::object();
+  if (callbacks.subscribe_topic(params, result)) {
+    response.success = true;
+    response.message = "Topic subscribed successfully";
+    response.data = result;
+    response.data["state"] = get_current_state(callbacks);
+  } else {
+    response.success = false;
+    const std::string detail = get_last_error(callbacks);
+    response.message =
+      detail.empty() ? result.value("message", "Failed to subscribe topic") : detail;
+    response.data = result;
+    response.data["state"] = get_current_state(callbacks);
+  }
+  return response;
+}
+
+RpcResponse handle_rpc_unsubscribe_topic(
+  const RpcCallbacks& callbacks, const nlohmann::json& params
+) {
+  RpcResponse response;
+  const std::string state = get_current_state(callbacks);
+  if (state != "ready") {
+    response.success = false;
+    response.message = "unsubscribe_topic is only allowed in READY state";
+    response.data["state"] = state;
+    return response;
+  }
+  if (!params.contains("topic") || !params["topic"].is_string() ||
+      trim_ascii(params["topic"].get<std::string>()).empty()) {
+    response.success = false;
+    response.message = "Missing required parameter: topic";
+    response.data["state"] = state;
+    return response;
+  }
+  if (!callbacks.unsubscribe_topic) {
+    response.success = false;
+    response.message = "Unsubscribe topic callback not registered";
+    response.data["state"] = state;
+    return response;
+  }
+
+  nlohmann::json result = nlohmann::json::object();
+  if (callbacks.unsubscribe_topic(params, result)) {
+    response.success = true;
+    response.message = "Topic unsubscribed successfully";
+    response.data = result;
+    response.data["state"] = get_current_state(callbacks);
+  } else {
+    response.success = false;
+    const std::string detail = get_last_error(callbacks);
+    response.message =
+      detail.empty() ? result.value("message", "Failed to unsubscribe topic") : detail;
+    response.data = result;
+    response.data["state"] = get_current_state(callbacks);
+  }
+  return response;
+}
+
 RpcResponse handle_rpc_get_log_levels(const RpcCallbacks& callbacks, const nlohmann::json& params) {
   (void)params;
   RpcResponse response;

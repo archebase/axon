@@ -19,6 +19,7 @@
 
 #include "../config/task_config.hpp"
 #include "event_broadcaster.hpp"
+#include "rpc_auth.hpp"
 #include "rpc_handlers.hpp"
 #include "websocket_server.hpp"
 
@@ -57,6 +58,11 @@ public:
    * @param port Port number to listen on (default: 8080)
    */
   HttpServer(const std::string& host = "0.0.0.0", uint16_t port = 8080);
+  HttpServer(const std::string& host, uint16_t port, const LocalRpcAuthConfig& auth_config);
+  HttpServer(
+    const std::string& host, uint16_t port, const LocalRpcAuthConfig& auth_config,
+    bool strict_local_http
+  );
 
   /**
    * Destructor - stops the server
@@ -170,6 +176,9 @@ private:
   RpcResponse handle_rpc_batch_begin(const nlohmann::json& params);
   RpcResponse handle_rpc_batch_finish(const nlohmann::json& params);
   RpcResponse handle_rpc_batch_cancel(const nlohmann::json& params);
+  RpcResponse handle_rpc_list_resolved_topics(const nlohmann::json& params);
+  RpcResponse handle_rpc_subscribe_topic(const nlohmann::json& params);
+  RpcResponse handle_rpc_unsubscribe_topic(const nlohmann::json& params);
   RpcResponse handle_rpc_get_log_levels(const nlohmann::json& params);
   RpcResponse handle_rpc_set_log_levels(const nlohmann::json& params);
   RpcResponse handle_rpc_set_config(const nlohmann::json& params);
@@ -188,6 +197,8 @@ private:
 
   std::string host_;
   uint16_t port_;
+  LocalRpcAuthConfig auth_config_;
+  bool strict_local_http_ = false;
   Callbacks callbacks_;
 
   std::unique_ptr<std::thread> server_thread_;

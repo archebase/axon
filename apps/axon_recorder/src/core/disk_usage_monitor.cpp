@@ -143,7 +143,7 @@ nlohmann::json DiskCleanupResult::to_json() const {
 }
 
 DiskUsageMonitor::DiskUsageMonitor(
-  DiskUsageLimitConfig limits, std::vector<DiskUsagePathConfig> paths
+  const DiskUsageLimitConfig& limits, std::vector<DiskUsagePathConfig> paths
 )
     : limits_(limits) {
   std::set<std::string> seen_paths;

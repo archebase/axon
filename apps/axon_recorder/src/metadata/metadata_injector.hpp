@@ -40,6 +40,17 @@ struct TopicStats {
 };
 
 /**
+ * Writer health summary persisted into optional sidecar JSON.
+ */
+struct WriterHealthSummary {
+  std::string state = "normal";
+  std::string writer_stall_state = "normal";
+  bool writer_stall_suspected = false;
+  uint64_t writer_partial_failures = 0;
+  uint64_t writer_queue_overflows = 0;
+};
+
+/**
  * MetadataInjector handles:
  * - Building metadata maps for axon.task, axon.device, axon.recording
  * - Writing metadata records to MCAP via McapWriterWrapper
@@ -104,6 +115,11 @@ public:
   void update_topic_stats(
     const std::string& topic, const std::string& message_type, uint64_t count
   );
+
+  /**
+   * Set the writer health summary for the current recording sidecar.
+   */
+  void set_writer_health_summary(const WriterHealthSummary& summary);
 
   /**
    * Inject metadata records into MCAP file
@@ -267,6 +283,8 @@ private:
   std::chrono::system_clock::time_point finish_time_;
 
   std::unordered_map<std::string, TopicStats> topic_stats_;
+  WriterHealthSummary writer_health_summary_;
+  bool has_writer_health_summary_ = false;
 
   std::string sidecar_path_;
   std::string checksum_;

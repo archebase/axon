@@ -130,10 +130,24 @@ std::string FinishCallbackPayload::to_json() const {
   oss << "\"skills\": " << string_array_to_json(metadata.skills) << ", ";
   oss << "\"factory\": \"" << escape_json_string(metadata.factory) << "\"";
   oss << "}, ";
-  if (error.empty()) {
+  oss << "\"writer_health\": {";
+  oss << "\"state\": \"" << escape_json_string(writer_health.state) << "\", ";
+  oss << "\"writer_stall_state\": \"" << escape_json_string(writer_health.writer_stall_state)
+      << "\", ";
+  oss << "\"writer_stall_suspected\": " << (writer_health.writer_stall_suspected ? "true" : "false")
+      << ", ";
+  oss << "\"writer_partial_failures\": " << writer_health.writer_partial_failures << ", ";
+  oss << "\"writer_queue_overflows\": " << writer_health.writer_queue_overflows;
+  oss << "}, ";
+  std::string effective_error = error;
+  if (effective_error.empty() && writer_health.writer_partial_failures > 0) {
+    effective_error =
+      "writer_partial_failures=" + std::to_string(writer_health.writer_partial_failures);
+  }
+  if (effective_error.empty()) {
     oss << "\"error\": null";
   } else {
-    oss << "\"error\": \"" << escape_json_string(error) << "\"";
+    oss << "\"error\": \"" << escape_json_string(effective_error) << "\"";
   }
   oss << "}";
   return oss.str();
@@ -150,6 +164,28 @@ HttpCallbackClient::HttpCallbackClient(const Config& config)
     : config_(config) {}
 
 HttpCallbackClient::~HttpCallbackClient() = default;
+
+void HttpCallbackClient::begin_async_callback() {
+  std::lock_guard<std::mutex> lock(async_mutex_);
+  ++active_async_callbacks_;
+}
+
+void HttpCallbackClient::finish_async_callback() {
+  {
+    std::lock_guard<std::mutex> lock(async_mutex_);
+    if (active_async_callbacks_ > 0) {
+      --active_async_callbacks_;
+    }
+  }
+  async_cv_.notify_all();
+}
+
+void HttpCallbackClient::wait_for_async_callbacks() {
+  std::unique_lock<std::mutex> lock(async_mutex_);
+  async_cv_.wait(lock, [this]() {
+    return active_async_callbacks_ == 0;
+  });
+}
 
 std::string HttpCallbackClient::get_iso8601_timestamp() {
   return get_iso8601_timestamp(std::chrono::system_clock::now());
@@ -382,16 +418,31 @@ void HttpCallbackClient::post_start_callback_async(
   // Capture shared_ptr to ensure the client outlives the async operation
   // This prevents use-after-free if HttpCallbackClient is destroyed before thread completes
   auto self = shared_from_this();
-  std::thread([self, task_config, payload]() {
-    auto result = self->post_start_callback(task_config, payload, nullptr);
-    if (!result.success) {
-      AXON_LOG_ERROR("Start callback failed" << axon::logging::kv("error", result.error_message));
-    } else {
-      AXON_LOG_INFO(
-        "Start callback sent successfully" << axon::logging::kv("task_id", task_config.task_id)
-      );
-    }
-  }).detach();
+  self->begin_async_callback();
+  try {
+    std::thread([self, task_config, payload]() {
+      try {
+        auto result = self->post_start_callback(task_config, payload, nullptr);
+        if (!result.success) {
+          AXON_LOG_ERROR(
+            "Start callback failed" << axon::logging::kv("error", result.error_message)
+          );
+        } else {
+          AXON_LOG_INFO(
+            "Start callback sent successfully" << axon::logging::kv("task_id", task_config.task_id)
+          );
+        }
+      } catch (const std::exception& e) {
+        AXON_LOG_ERROR("Start callback threw" << axon::logging::kv("error", e.what()));
+      } catch (...) {
+        AXON_LOG_ERROR("Start callback threw unknown exception");
+      }
+      self->finish_async_callback();
+    }).detach();
+  } catch (...) {
+    self->finish_async_callback();
+    throw;
+  }
 }
 
 void HttpCallbackClient::post_finish_callback_async(
@@ -400,16 +451,31 @@ void HttpCallbackClient::post_finish_callback_async(
   // Capture shared_ptr to ensure the client outlives the async operation
   // This prevents use-after-free if HttpCallbackClient is destroyed before thread completes
   auto self = shared_from_this();
-  std::thread([self, task_config, payload]() {
-    auto result = self->post_finish_callback(task_config, payload, nullptr);
-    if (!result.success) {
-      AXON_LOG_ERROR("Finish callback failed" << axon::logging::kv("error", result.error_message));
-    } else {
-      AXON_LOG_INFO(
-        "Finish callback sent successfully" << axon::logging::kv("task_id", task_config.task_id)
-      );
-    }
-  }).detach();
+  self->begin_async_callback();
+  try {
+    std::thread([self, task_config, payload]() {
+      try {
+        auto result = self->post_finish_callback(task_config, payload, nullptr);
+        if (!result.success) {
+          AXON_LOG_ERROR(
+            "Finish callback failed" << axon::logging::kv("error", result.error_message)
+          );
+        } else {
+          AXON_LOG_INFO(
+            "Finish callback sent successfully" << axon::logging::kv("task_id", task_config.task_id)
+          );
+        }
+      } catch (const std::exception& e) {
+        AXON_LOG_ERROR("Finish callback threw" << axon::logging::kv("error", e.what()));
+      } catch (...) {
+        AXON_LOG_ERROR("Finish callback threw unknown exception");
+      }
+      self->finish_async_callback();
+    }).detach();
+  } catch (...) {
+    self->finish_async_callback();
+    throw;
+  }
 }
 
 }  // namespace recorder

@@ -10,7 +10,10 @@
 #include <cctype>
 #include <fstream>
 #include <optional>
+#include <regex>
+#include <set>
 #include <sstream>
+#include <utility>
 
 #include "../core/recorder.hpp"
 
@@ -186,6 +189,117 @@ bool validate_ros_qos_config(const RosQosConfig& qos, std::string& error_msg) {
     return false;
   }
   return true;
+}
+
+std::vector<std::string> parse_string_sequence(const YAML::Node& node) {
+  std::vector<std::string> values;
+  if (!node || !node.IsSequence()) {
+    return values;
+  }
+  for (const auto& item : node) {
+    values.push_back(item.as<std::string>());
+  }
+  return values;
+}
+
+void parse_upload_policy_filter_set(const YAML::Node& node, UploadPolicyFilterSet& filters) {
+  if (!node || !node.IsMap()) {
+    return;
+  }
+  if (node["include_exact"]) {
+    filters.include_exact = parse_string_sequence(node["include_exact"]);
+  }
+  if (node["include_regex"]) {
+    filters.include_regex = parse_string_sequence(node["include_regex"]);
+  }
+  if (node["exclude_exact"]) {
+    filters.exclude_exact = parse_string_sequence(node["exclude_exact"]);
+  }
+  if (node["exclude_regex"]) {
+    filters.exclude_regex = parse_string_sequence(node["exclude_regex"]);
+  }
+}
+
+void parse_topic_policy(const YAML::Node& node, TopicPolicyConfig& policy) {
+  if (!node || !node.IsMap()) {
+    return;
+  }
+
+  auto parse_any_sequence = [&](std::initializer_list<const char*> keys) {
+    std::vector<std::string> values;
+    for (const char* key : keys) {
+      if (node[key]) {
+        values = parse_string_sequence(node[key]);
+        break;
+      }
+    }
+    return values;
+  };
+
+  policy.allow_exact = parse_any_sequence({"allow_exact", "include_exact"});
+  policy.allow_regex = parse_any_sequence({"allow_regex", "include_regex"});
+  policy.deny_exact = parse_any_sequence({"deny_exact", "exclude_exact"});
+  policy.deny_regex = parse_any_sequence({"deny_regex", "exclude_regex"});
+}
+
+void parse_upload_policy(const YAML::Node& node, UploadPolicyConfig& policy) {
+  if (!node || !node.IsMap()) {
+    return;
+  }
+  if (node["enabled"]) {
+    policy.enabled = node["enabled"].as<bool>();
+  }
+  if (node["dry_run"]) {
+    policy.dry_run = node["dry_run"].as<bool>();
+  }
+  if (node["staging_dir"]) {
+    policy.staging_dir = node["staging_dir"].as<std::string>();
+  }
+  if (node["staging_cleanup_age_hours"]) {
+    policy.staging_cleanup_age_hours = node["staging_cleanup_age_hours"].as<int>();
+  }
+  if (node["staging_cleanup_interval_ms"]) {
+    policy.staging_cleanup_interval_ms = node["staging_cleanup_interval_ms"].as<int>();
+  }
+  if (!node["rules"] || !node["rules"].IsSequence()) {
+    return;
+  }
+
+  policy.rules.clear();
+  for (const auto& rule_node : node["rules"]) {
+    if (!rule_node.IsMap()) {
+      continue;
+    }
+    UploadPolicyRuleConfig rule;
+    if (rule_node["name"]) {
+      rule.name = rule_node["name"].as<std::string>();
+    }
+    if (rule_node["priority"]) {
+      rule.priority = rule_node["priority"].as<int>();
+    }
+    if (rule_node["topics"]) {
+      parse_upload_policy_filter_set(rule_node["topics"], rule.topics);
+    }
+    if (rule_node["message_types"]) {
+      parse_upload_policy_filter_set(rule_node["message_types"], rule.message_types);
+    }
+    if (rule_node["trigger"] && rule_node["trigger"].IsMap()) {
+      const auto trigger = rule_node["trigger"];
+      if (trigger["on_task_complete"]) {
+        rule.trigger.on_task_complete = trigger["on_task_complete"].as<bool>();
+      }
+      if (trigger["min_file_size_mb"]) {
+        rule.trigger.min_file_size_mb = trigger["min_file_size_mb"].as<double>();
+      }
+      if (trigger["interval_sec"]) {
+        rule.trigger.interval_sec = trigger["interval_sec"].as<int>();
+      }
+    }
+    if (rule_node["bandwidth_limit_mbps"]) {
+      rule.bandwidth_limit_mbps = rule_node["bandwidth_limit_mbps"].as<double>();
+    }
+    policy.rules.push_back(std::move(rule));
+  }
 }
 
 }  // namespace
@@ -401,6 +515,10 @@ bool ConfigParser::load_from_string(const std::string& yaml_content, RecorderCon
       parse_rpc(node["rpc"], config.rpc);
     }
 
+    if (node["security"]) {
+      parse_security(node["security"], config.security);
+    }
+
     return true;
   } catch (const YAML::Exception& e) {
     last_error_ = "Failed to parse YAML content: " + std::string(e.what());
@@ -421,11 +539,18 @@ bool ConfigParser::save_to_file(const std::string& path, const RecorderConfig& c
     node["subscriptions"] = YAML::Node(YAML::NodeType::Sequence);
     for (const auto& subscription : config.subscriptions) {
       YAML::Node subscription_node;
-      subscription_node["name"] = subscription.topic_name;
-      subscription_node["message_type"] = subscription.message_type;
+      if (!subscription.topic_regex.empty()) {
+        subscription_node["topic_regex"] = subscription.topic_regex;
+      } else {
+        subscription_node["name"] = subscription.topic_name;
+      }
+      if (!subscription.message_type.empty()) {
+        subscription_node["message_type"] = subscription.message_type;
+      }
       subscription_node["batch_size"] = subscription.batch_size;
       subscription_node["flush_interval_ms"] = subscription.flush_interval_ms;
       subscription_node["qos_depth"] = subscription.qos_depth;
+      subscription_node["required"] = subscription.required;
       if (subscription.qos.has_overrides()) {
         YAML::Node qos_node;
         if (subscription.qos.mode.has_value()) {
@@ -522,6 +647,9 @@ bool ConfigParser::parse_subscriptions(
     if (subscription_node["name"]) {
       subscription.topic_name = subscription_node["name"].as<std::string>();
     }
+    if (subscription_node["topic_regex"]) {
+      subscription.topic_regex = subscription_node["topic_regex"].as<std::string>();
+    }
     if (subscription_node["message_type"]) {
       subscription.message_type = subscription_node["message_type"].as<std::string>();
     }
@@ -533,6 +661,9 @@ bool ConfigParser::parse_subscriptions(
     }
     if (auto qos_depth = parse_optional_qos_depth(subscription_node["qos_depth"])) {
       subscription.qos_depth = *qos_depth;
+    }
+    if (subscription_node["required"]) {
+      subscription.required = subscription_node["required"].as<bool>();
     }
     if (auto reliability = parse_optional_qos_reliability(subscription_node["qos_reliable"])) {
       subscription.qos.reliability = reliability;
@@ -687,6 +818,10 @@ bool ConfigParser::parse_recording(const YAML::Node& node, RecordingConfig& reco
     }
   }
 
+  if (node["topic_policy"]) {
+    parse_topic_policy(node["topic_policy"], recording.topic_policy);
+  }
+
   // Parse schema search paths for message definition resolution
   if (node["schema_search_paths"]) {
     const auto& paths_node = node["schema_search_paths"];
@@ -821,6 +956,10 @@ bool ConfigParser::parse_upload(const YAML::Node& node, UploadConfig& upload) {
     }
   }
 
+  if (node["policy"]) {
+    parse_upload_policy(node["policy"], upload.policy);
+  }
+
   // Parse other upload settings
   if (node["num_workers"]) {
     upload.num_workers = node["num_workers"].as<int>();
@@ -870,6 +1009,9 @@ bool ConfigParser::parse_http_server(const YAML::Node& node, HttpServerConfig& h
   if (node["auth_token"]) {
     http_server.auth_token = node["auth_token"].as<std::string>();
   }
+  if (node["auth_token_file"]) {
+    http_server.auth_token_file = node["auth_token_file"].as<std::string>();
+  }
 
   return true;
 }
@@ -896,6 +1038,9 @@ bool ConfigParser::parse_rpc(const YAML::Node& node, RpcModeConfig& rpc) {
     }
     if (ws["auth_token"]) {
       rpc.ws_client.auth_token = ws["auth_token"].as<std::string>();
+    }
+    if (ws["auth_token_file"]) {
+      rpc.ws_client.auth_token_file = ws["auth_token_file"].as<std::string>();
     }
     if (ws["reconnect_initial_delay_ms"]) {
       rpc.ws_client.reconnect_initial_delay_ms = ws["reconnect_initial_delay_ms"].as<int>();
@@ -937,6 +1082,129 @@ bool ConfigParser::parse_rpc(const YAML::Node& node, RpcModeConfig& rpc) {
   return true;
 }
 
+bool ConfigParser::parse_security(const YAML::Node& node, SecurityConfig& security) {
+  if (node["strict_local_http"]) {
+    security.strict_local_http = node["strict_local_http"].as<bool>();
+  }
+
+  if (node["callback_allowlist"]) {
+    const auto allowlist = node["callback_allowlist"];
+    if (allowlist["allowed_schemes"]) {
+      security.callback_allowlist.allowed_schemes =
+        parse_string_sequence(allowlist["allowed_schemes"]);
+    }
+    if (allowlist["allowed_hosts"]) {
+      security.callback_allowlist.allowed_hosts = parse_string_sequence(allowlist["allowed_hosts"]);
+    }
+    if (allowlist["allowed_path_prefixes"]) {
+      security.callback_allowlist.allowed_path_prefixes =
+        parse_string_sequence(allowlist["allowed_path_prefixes"]);
+    }
+  }
+
+  return true;
+}
+
+bool validate_non_empty_string_list(
+  const std::vector<std::string>& values, const std::string& field, std::string& error_msg
+) {
+  for (const auto& value : values) {
+    if (trim_ascii(value).empty()) {
+      error_msg = field + " contains an empty entry";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool validate_regex_list(
+  const std::vector<std::string>& patterns, const std::string& field, std::string& error_msg
+) {
+  if (!validate_non_empty_string_list(patterns, field, error_msg)) {
+    return false;
+  }
+  for (const auto& pattern : patterns) {
+    try {
+      std::regex compiled(pattern);
+      (void)compiled;
+    } catch (const std::regex_error& e) {
+      error_msg = field + " contains invalid regex '" + pattern + "': " + e.what();
+      return false;
+    }
+  }
+  return true;
+}
+
+bool exact_rule_matches(const std::vector<std::string>& rules, const std::string& topic) {
+  return std::find(rules.begin(), rules.end(), topic) != rules.end();
+}
+
+bool regex_rule_matches(
+  const std::vector<std::string>& rules, const std::string& topic, std::string* matched_rule
+) {
+  for (const auto& rule : rules) {
+    if (std::regex_match(topic, std::regex(rule))) {
+      if (matched_rule != nullptr) {
+        *matched_rule = rule;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool topic_allowed_by_policy(
+  const TopicPolicyConfig& policy, const std::string& topic, std::string* reason
+) {
+  if (policy.empty()) {
+    if (reason != nullptr) {
+      *reason = "allowed by empty topic policy";
+    }
+    return true;
+  }
+
+  if (exact_rule_matches(policy.deny_exact, topic)) {
+    if (reason != nullptr) {
+      *reason = "matched deny_exact rule";
+    }
+    return false;
+  }
+
+  std::string matched_regex;
+  if (regex_rule_matches(policy.deny_regex, topic, &matched_regex)) {
+    if (reason != nullptr) {
+      *reason = "matched deny_regex rule '" + matched_regex + "'";
+    }
+    return false;
+  }
+
+  if (!policy.has_allow_rules()) {
+    if (reason != nullptr) {
+      *reason = "allowed because no allow rules are configured";
+    }
+    return true;
+  }
+
+  if (exact_rule_matches(policy.allow_exact, topic)) {
+    if (reason != nullptr) {
+      *reason = "matched allow_exact rule";
+    }
+    return true;
+  }
+
+  if (regex_rule_matches(policy.allow_regex, topic, &matched_regex)) {
+    if (reason != nullptr) {
+      *reason = "matched allow_regex rule '" + matched_regex + "'";
+    }
+    return true;
+  }
+
+  if (reason != nullptr) {
+    *reason = "did not match any allow rule";
+  }
+  return false;
+}
+
 bool ConfigParser::validate(const RecorderConfig& config, std::string& error_msg) {
   // Validate upload config first if enabled (to get specific error messages)
   if (config.upload.enabled) {
@@ -957,11 +1225,27 @@ bool ConfigParser::validate(const RecorderConfig& config, std::string& error_msg
   }
 
   for (const auto& subscription : config.subscriptions) {
-    if (subscription.topic_name.empty()) {
+    const bool has_topic_name = !subscription.topic_name.empty();
+    const bool has_topic_regex = !subscription.topic_regex.empty();
+    if (has_topic_name && has_topic_regex) {
+      error_msg = "Subscription cannot set both name and topic_regex";
+      return false;
+    }
+    if (!has_topic_name && !has_topic_regex) {
       error_msg = "Subscription topic_name is empty";
       return false;
     }
-    if (subscription.message_type.empty()) {
+    if (has_topic_regex) {
+      try {
+        std::regex compiled(subscription.topic_regex);
+        (void)compiled;
+      } catch (const std::regex_error& e) {
+        error_msg = "Subscription topic_regex contains invalid regex '" + subscription.topic_regex +
+                    "': " + e.what();
+        return false;
+      }
+    }
+    if (has_topic_name && subscription.message_type.empty()) {
       error_msg = "Subscription message_type is empty";
       return false;
     }
@@ -974,6 +1258,33 @@ bool ConfigParser::validate(const RecorderConfig& config, std::string& error_msg
       return false;
     }
     if (!validate_ros_qos_config(subscription.qos, error_msg)) {
+      return false;
+    }
+  }
+
+  const auto& topic_policy = config.recording.topic_policy;
+  if (!validate_non_empty_string_list(
+        topic_policy.allow_exact, "recording.topic_policy.allow_exact", error_msg
+      ) ||
+      !validate_non_empty_string_list(
+        topic_policy.deny_exact, "recording.topic_policy.deny_exact", error_msg
+      ) ||
+      !validate_regex_list(
+        topic_policy.allow_regex, "recording.topic_policy.allow_regex", error_msg
+      ) ||
+      !validate_regex_list(
+        topic_policy.deny_regex, "recording.topic_policy.deny_regex", error_msg
+      )) {
+    return false;
+  }
+  for (const auto& subscription : config.subscriptions) {
+    if (!subscription.required || !subscription.topic_regex.empty()) {
+      continue;
+    }
+    std::string reason;
+    if (!topic_allowed_by_policy(topic_policy, subscription.topic_name, &reason)) {
+      error_msg = "Required topic '" + subscription.topic_name +
+                  "' is not allowed by recording.topic_policy: " + reason;
       return false;
     }
   }
@@ -1050,6 +1361,56 @@ bool ConfigParser::validate(const RecorderConfig& config, std::string& error_msg
   return true;
 }
 
+nlohmann::json ConfigParser::build_topic_policy_report(const RecorderConfig& config) {
+  const auto& policy = config.recording.topic_policy;
+  nlohmann::json report;
+  report["enabled"] = !policy.empty();
+  report["allow_mode"] = policy.has_allow_rules() ? "allow_list" : "all_except_deny";
+  report["allow_exact"] = policy.allow_exact;
+  report["allow_regex"] = policy.allow_regex;
+  report["deny_exact"] = policy.deny_exact;
+  report["deny_regex"] = policy.deny_regex;
+  report["included_topics"] = nlohmann::json::array();
+  report["excluded_topics"] = nlohmann::json::array();
+  report["required_violations"] = nlohmann::json::array();
+  report["regex_subscriptions"] = nlohmann::json::array();
+
+  for (const auto& subscription : config.subscriptions) {
+    if (!subscription.topic_regex.empty()) {
+      report["regex_subscriptions"].push_back(
+        {{"topic_regex", subscription.topic_regex},
+         {"message_type",
+          subscription.message_type.empty() ? nlohmann::json(nullptr)
+                                            : nlohmann::json(subscription.message_type)},
+         {"required", subscription.required},
+         {"reason", "requires middleware discovery"}}
+      );
+      continue;
+    }
+    std::string reason;
+    const bool allowed = topic_allowed_by_policy(policy, subscription.topic_name, &reason);
+    nlohmann::json item = {
+      {"topic", subscription.topic_name},
+      {"message_type", subscription.message_type},
+      {"required", subscription.required},
+      {"reason", reason}
+    };
+
+    if (allowed) {
+      report["included_topics"].push_back(std::move(item));
+    } else {
+      if (subscription.required) {
+        report["required_violations"].push_back(item);
+      }
+      report["excluded_topics"].push_back(std::move(item));
+    }
+  }
+
+  report["included_count"] = report["included_topics"].size();
+  report["excluded_count"] = report["excluded_topics"].size();
+  return report;
+}
+
 bool ConfigParser::validate_upload_config(const UploadConfig& upload, std::string& error_msg) {
   if (!upload.enabled) {
     return true;  // Nothing to validate if disabled
@@ -1108,6 +1469,54 @@ bool ConfigParser::validate_upload_config(const UploadConfig& upload, std::strin
   if (upload.state_db_path.empty()) {
     error_msg = "Upload enabled but state_db_path is empty";
     return false;
+  }
+
+  if (upload.policy.enabled) {
+    if (upload.policy.staging_dir.empty()) {
+      error_msg = "Upload policy enabled but staging_dir is empty";
+      return false;
+    }
+    if (upload.policy.staging_cleanup_age_hours < 0) {
+      error_msg = "Upload policy staging_cleanup_age_hours must be >= 0";
+      return false;
+    }
+    if (upload.policy.staging_cleanup_interval_ms < 0) {
+      error_msg = "Upload policy staging_cleanup_interval_ms must be >= 0";
+      return false;
+    }
+    if (upload.policy.rules.empty()) {
+      error_msg = "Upload policy enabled but no rules are configured";
+      return false;
+    }
+
+    std::set<std::string> rule_names;
+    for (const auto& rule : upload.policy.rules) {
+      if (rule.name.empty()) {
+        error_msg = "Upload policy rule name must not be empty";
+        return false;
+      }
+      if (!rule_names.insert(rule.name).second) {
+        error_msg = "Duplicate upload policy rule name: " + rule.name;
+        return false;
+      }
+      if (rule.trigger.min_file_size_mb < 0.0) {
+        error_msg = "Upload policy min_file_size_mb must be >= 0";
+        return false;
+      }
+      if (rule.trigger.interval_sec < 0) {
+        error_msg = "Upload policy interval_sec must be >= 0";
+        return false;
+      }
+      if (!rule.trigger.on_task_complete && rule.trigger.min_file_size_mb <= 0.0 &&
+          rule.trigger.interval_sec <= 0) {
+        error_msg = "Upload policy rule must configure at least one trigger";
+        return false;
+      }
+      if (rule.bandwidth_limit_mbps < 0.0) {
+        error_msg = "Upload policy bandwidth_limit_mbps must be >= 0";
+        return false;
+      }
+    }
   }
 
   return true;

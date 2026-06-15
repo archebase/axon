@@ -95,6 +95,7 @@ subscriptions:
     batch_size: 50
     flush_interval_ms: 500
     qos_depth: 64
+    required: true
   - name: /imu/data
     message_type: sensor_msgs/Imu
     batch_size: 200
@@ -178,9 +179,11 @@ upload:
   EXPECT_EQ(config.subscriptions[0].batch_size, 50);
   EXPECT_EQ(config.subscriptions[0].flush_interval_ms, 500);
   EXPECT_EQ(config.subscriptions[0].qos_depth, 64u);
+  EXPECT_TRUE(config.subscriptions[0].required);
   EXPECT_FALSE(config.subscriptions[0].qos.has_overrides());
   EXPECT_EQ(config.subscriptions[1].topic_name, "/imu/data");
   EXPECT_EQ(config.subscriptions[1].batch_size, 200);
+  EXPECT_FALSE(config.subscriptions[1].required);
   EXPECT_TRUE(config.subscriptions[1].qos.auto_mode);
   EXPECT_EQ(config.subscriptions[1].qos.mode.value(), "auto");
   EXPECT_EQ(config.subscriptions[1].qos_depth, 24u);
@@ -242,6 +245,7 @@ rpc:
   ws_client:
     url: ws://keystone:8090/rpc
     auth_token: keep_me_secret
+    auth_token_file: /var/lib/axon/secrets/ws_client.token
     ping_interval_ms: 12000
     ping_timeout_ms: 3000
     time_gap_check_enabled: true
@@ -262,6 +266,7 @@ rpc:
   EXPECT_EQ(config.rpc.mode, RpcMode::WS_CLIENT);
   EXPECT_EQ(config.rpc.ws_client.url, "ws://keystone:8090/rpc");
   EXPECT_EQ(config.rpc.ws_client.auth_token, "keep_me_secret");
+  EXPECT_EQ(config.rpc.ws_client.auth_token_file, "/var/lib/axon/secrets/ws_client.token");
   EXPECT_EQ(config.rpc.ws_client.ping_interval_ms, 12000);
   EXPECT_EQ(config.rpc.ws_client.ping_timeout_ms, 3000);
   EXPECT_TRUE(config.rpc.ws_client.time_gap_check_enabled);
@@ -269,6 +274,62 @@ rpc:
   EXPECT_EQ(config.rpc.ws_client.time_gap_critical_threshold_ms, 1000);
   EXPECT_EQ(config.rpc.ws_client.time_gap_max_round_trip_ms, 1500);
   EXPECT_EQ(config.rpc.ws_client.time_gap_stale_after_ms, 5000);
+}
+
+TEST_F(ConfigParserTest, ParseHttpServerAuthTokenFile) {
+  const std::string yaml = R"(
+dataset:
+  path: /data/recordings
+subscriptions:
+  - name: /status
+    message_type: std_msgs/String
+http_server:
+  host: 127.0.0.1
+  port: 8080
+  auth_token: local_inline_token
+  auth_token_file: /var/lib/axon/secrets/recorder_http.token
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  EXPECT_TRUE(parser.load_from_string(yaml, config));
+  EXPECT_EQ(config.http_server.host, "127.0.0.1");
+  EXPECT_EQ(config.http_server.port, 8080);
+  EXPECT_EQ(config.http_server.auth_token, "local_inline_token");
+  EXPECT_EQ(config.http_server.auth_token_file, "/var/lib/axon/secrets/recorder_http.token");
+}
+
+TEST_F(ConfigParserTest, ParseSecurityCallbackAllowlist) {
+  const std::string yaml = R"(
+dataset:
+  path: /data/recordings
+subscriptions:
+  - name: /status
+    message_type: std_msgs/String
+security:
+  strict_local_http: true
+  callback_allowlist:
+    allowed_schemes:
+      - http
+      - https
+    allowed_hosts:
+      - keystone.local
+      - keystone.local:8080
+    allowed_path_prefixes:
+      - /api/axon/callbacks/
+      - /recorder/callbacks/
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  EXPECT_TRUE(parser.load_from_string(yaml, config));
+  EXPECT_TRUE(config.security.strict_local_http);
+  ASSERT_EQ(config.security.callback_allowlist.allowed_schemes.size(), 2U);
+  EXPECT_EQ(config.security.callback_allowlist.allowed_schemes.at(0), "http");
+  ASSERT_EQ(config.security.callback_allowlist.allowed_hosts.size(), 2U);
+  EXPECT_EQ(config.security.callback_allowlist.allowed_hosts.at(1), "keystone.local:8080");
+  ASSERT_EQ(config.security.callback_allowlist.allowed_path_prefixes.size(), 2U);
+  EXPECT_EQ(config.security.callback_allowlist.allowed_path_prefixes.at(0), "/api/axon/callbacks/");
 }
 
 TEST_F(ConfigParserTest, ParseTransientSidecarGenerationMode) {
@@ -283,6 +344,177 @@ recording:
   EXPECT_TRUE(parser.load_from_string(yaml, config));
   EXPECT_TRUE(config.recording.sidecar_json_enabled);
   EXPECT_EQ(config.recording.sidecar_generation_mode, "transient");
+}
+
+TEST_F(ConfigParserTest, ParseRecordingTopicPolicy) {
+  const std::string yaml = R"(
+dataset:
+  path: /data
+subscriptions:
+  - name: /nav/odom
+    message_type: nav_msgs/msg/Odometry
+recording:
+  topic_policy:
+    allow_exact:
+      - /nav/odom
+    allow_regex:
+      - "^/camera/.*"
+    deny_exact:
+      - /camera/debug
+    deny_regex:
+      - "^/debug/.*"
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  ASSERT_TRUE(parser.load_from_string(yaml, config));
+
+  EXPECT_EQ(config.recording.topic_policy.allow_exact, std::vector<std::string>{"/nav/odom"});
+  EXPECT_EQ(config.recording.topic_policy.allow_regex, std::vector<std::string>{"^/camera/.*"});
+  EXPECT_EQ(config.recording.topic_policy.deny_exact, std::vector<std::string>{"/camera/debug"});
+  EXPECT_EQ(config.recording.topic_policy.deny_regex, std::vector<std::string>{"^/debug/.*"});
+  EXPECT_TRUE(config.recording.topic_policy.has_allow_rules());
+
+  std::string error_msg;
+  EXPECT_TRUE(ConfigParser::validate(config, error_msg));
+}
+
+TEST_F(ConfigParserTest, ParseRecordingTopicPolicyIncludeExcludeAliases) {
+  const std::string yaml = R"(
+dataset:
+  path: /data
+subscriptions:
+  - name: /nav/odom
+    message_type: nav_msgs/msg/Odometry
+recording:
+  topic_policy:
+    include_exact:
+      - /nav/odom
+    include_regex:
+      - "^/tf.*"
+    exclude_exact:
+      - /tf_static/debug
+    exclude_regex:
+      - "^/debug/.*"
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  ASSERT_TRUE(parser.load_from_string(yaml, config));
+
+  EXPECT_EQ(config.recording.topic_policy.allow_exact, std::vector<std::string>{"/nav/odom"});
+  EXPECT_EQ(config.recording.topic_policy.allow_regex, std::vector<std::string>{"^/tf.*"});
+  EXPECT_EQ(config.recording.topic_policy.deny_exact, std::vector<std::string>{"/tf_static/debug"});
+  EXPECT_EQ(config.recording.topic_policy.deny_regex, std::vector<std::string>{"^/debug/.*"});
+}
+
+TEST_F(ConfigParserTest, InvalidRecordingTopicPolicyRegexFailsValidation) {
+  const std::string yaml = R"(
+dataset:
+  path: /data
+subscriptions:
+  - name: /nav/odom
+    message_type: nav_msgs/msg/Odometry
+recording:
+  topic_policy:
+    allow_regex:
+      - "["
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  ASSERT_TRUE(parser.load_from_string(yaml, config));
+
+  std::string error_msg;
+  EXPECT_FALSE(ConfigParser::validate(config, error_msg));
+  EXPECT_NE(error_msg.find("recording.topic_policy.allow_regex"), std::string::npos);
+}
+
+TEST_F(ConfigParserTest, BuildTopicPolicyReportSplitsIncludedExcludedTopics) {
+  const std::string yaml = R"(
+dataset:
+  path: /data
+subscriptions:
+  - name: /nav/odom
+    message_type: nav_msgs/msg/Odometry
+    required: true
+  - name: /camera/front
+    message_type: sensor_msgs/msg/Image
+  - name: /camera/debug
+    message_type: sensor_msgs/msg/Image
+  - name: /debug/raw
+    message_type: std_msgs/msg/String
+recording:
+  topic_policy:
+    allow_exact:
+      - /nav/odom
+    allow_regex:
+      - "^/camera/.*"
+    deny_exact:
+      - /camera/debug
+    deny_regex:
+      - "^/debug/.*"
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  ASSERT_TRUE(parser.load_from_string(yaml, config));
+
+  std::string error_msg;
+  ASSERT_TRUE(ConfigParser::validate(config, error_msg)) << error_msg;
+
+  const auto report = ConfigParser::build_topic_policy_report(config);
+  EXPECT_TRUE(report.at("enabled").get<bool>());
+  EXPECT_EQ(report.at("allow_mode").get<std::string>(), "allow_list");
+  EXPECT_EQ(report.at("included_count").get<size_t>(), 2U);
+  EXPECT_EQ(report.at("excluded_count").get<size_t>(), 2U);
+
+  const auto& included = report.at("included_topics");
+  ASSERT_EQ(included.size(), 2U);
+  EXPECT_EQ(included.at(0).at("topic").get<std::string>(), "/nav/odom");
+  EXPECT_TRUE(included.at(0).at("required").get<bool>());
+  EXPECT_EQ(included.at(1).at("topic").get<std::string>(), "/camera/front");
+  EXPECT_FALSE(included.at(1).at("required").get<bool>());
+
+  const auto& excluded = report.at("excluded_topics");
+  ASSERT_EQ(excluded.size(), 2U);
+  EXPECT_EQ(excluded.at(0).at("topic").get<std::string>(), "/camera/debug");
+  EXPECT_NE(excluded.at(0).at("reason").get<std::string>().find("deny_exact"), std::string::npos);
+  EXPECT_EQ(excluded.at(1).at("topic").get<std::string>(), "/debug/raw");
+  EXPECT_NE(excluded.at(1).at("reason").get<std::string>().find("deny_regex"), std::string::npos);
+  EXPECT_TRUE(report.at("required_violations").empty());
+}
+
+TEST_F(ConfigParserTest, RequiredTopicDeniedByPolicyFailsValidationAndReportShowsViolation) {
+  const std::string yaml = R"(
+dataset:
+  path: /data
+subscriptions:
+  - name: /critical/odom
+    message_type: nav_msgs/msg/Odometry
+    required: true
+recording:
+  topic_policy:
+    deny_exact:
+      - /critical/odom
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  ASSERT_TRUE(parser.load_from_string(yaml, config));
+
+  std::string error_msg;
+  EXPECT_FALSE(ConfigParser::validate(config, error_msg));
+  EXPECT_NE(error_msg.find("Required topic '/critical/odom'"), std::string::npos);
+
+  const auto report = ConfigParser::build_topic_policy_report(config);
+  EXPECT_EQ(report.at("included_count").get<size_t>(), 0U);
+  EXPECT_EQ(report.at("excluded_count").get<size_t>(), 1U);
+
+  const auto& violations = report.at("required_violations");
+  ASSERT_EQ(violations.size(), 1U);
+  EXPECT_EQ(violations.at(0).at("topic").get<std::string>(), "/critical/odom");
+  EXPECT_TRUE(violations.at(0).at("required").get<bool>());
 }
 
 // ============================================================================
@@ -491,6 +723,58 @@ TEST_F(ConfigParserTest, ValidateFailsWithEmptyMessageType) {
   std::string error_msg;
   EXPECT_FALSE(ConfigParser::validate(config, error_msg));
   EXPECT_EQ(error_msg, "Subscription message_type is empty");
+}
+
+TEST_F(ConfigParserTest, RegexSubscriptionCanOmitMessageType) {
+  const std::string yaml = R"(
+dataset:
+  path: /data
+subscriptions:
+  - topic_regex: "^/camera/.*/image_raw$"
+    required: true
+    qos_depth: 8
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  ASSERT_TRUE(parser.load_from_string(yaml, config));
+  ASSERT_EQ(config.subscriptions.size(), 1U);
+  EXPECT_TRUE(config.subscriptions[0].topic_name.empty());
+  EXPECT_EQ(config.subscriptions[0].topic_regex, "^/camera/.*/image_raw$");
+  EXPECT_TRUE(config.subscriptions[0].message_type.empty());
+  EXPECT_TRUE(config.subscriptions[0].required);
+  EXPECT_EQ(config.subscriptions[0].qos_depth, 8U);
+
+  std::string error_msg;
+  EXPECT_TRUE(ConfigParser::validate(config, error_msg)) << error_msg;
+}
+
+TEST_F(ConfigParserTest, ValidateFailsWithInvalidTopicRegex) {
+  RecorderConfig config;
+  config.dataset.path = "/data";
+  config.dataset.mode = "create";
+  SubscriptionConfig subscription;
+  subscription.topic_regex = "[";
+  config.subscriptions.push_back(subscription);
+
+  std::string error_msg;
+  EXPECT_FALSE(ConfigParser::validate(config, error_msg));
+  EXPECT_NE(error_msg.find("Subscription topic_regex contains invalid regex"), std::string::npos);
+}
+
+TEST_F(ConfigParserTest, ValidateFailsWhenSubscriptionHasNameAndTopicRegex) {
+  RecorderConfig config;
+  config.dataset.path = "/data";
+  config.dataset.mode = "create";
+  SubscriptionConfig subscription;
+  subscription.topic_name = "/test";
+  subscription.topic_regex = "^/test$";
+  subscription.message_type = "std_msgs/String";
+  config.subscriptions.push_back(subscription);
+
+  std::string error_msg;
+  EXPECT_FALSE(ConfigParser::validate(config, error_msg));
+  EXPECT_EQ(error_msg, "Subscription cannot set both name and topic_regex");
 }
 
 TEST_F(ConfigParserTest, ValidateFailsWithZeroBatchSize) {
@@ -932,6 +1216,46 @@ TEST_F(ConfigParserTest, ValidateUploadConfigEmptyStateDbPath) {
   EXPECT_NE(error_msg.find("state_db_path"), std::string::npos);
 }
 
+TEST_F(ConfigParserTest, ValidateUploadPolicyConfig) {
+  UploadConfig upload;
+  upload.enabled = true;
+  upload.s3.bucket = "test-bucket";
+  upload.state_db_path = "/var/lib/axon/state.db";
+  upload.policy.enabled = true;
+  upload.policy.rules.push_back(
+    {"nav-core",
+     10,
+     {{"/odom"}, {"^/nav/.*"}, {"/debug/raw"}, {}},
+     {{}, {}, {}, {"^debug_msgs/.*"}},
+     {true, 0.0, 0},
+     20.0}
+  );
+
+  std::string error_msg;
+  EXPECT_TRUE(ConfigParser::validate_upload_config(upload, error_msg));
+
+  upload.policy.staging_cleanup_age_hours = -1;
+  EXPECT_FALSE(ConfigParser::validate_upload_config(upload, error_msg));
+  EXPECT_NE(error_msg.find("staging_cleanup_age_hours"), std::string::npos);
+  upload.policy.staging_cleanup_age_hours = 168;
+
+  upload.policy.staging_cleanup_interval_ms = -1;
+  EXPECT_FALSE(ConfigParser::validate_upload_config(upload, error_msg));
+  EXPECT_NE(error_msg.find("staging_cleanup_interval_ms"), std::string::npos);
+  upload.policy.staging_cleanup_interval_ms = 3600000;
+
+  upload.policy.rules[0].trigger.on_task_complete = false;
+  upload.policy.rules[0].trigger.min_file_size_mb = 0.0;
+  upload.policy.rules[0].trigger.interval_sec = 0;
+  EXPECT_FALSE(ConfigParser::validate_upload_config(upload, error_msg));
+  EXPECT_NE(error_msg.find("trigger"), std::string::npos);
+
+  upload.policy.rules[0].trigger.on_task_complete = true;
+  upload.policy.rules.push_back(upload.policy.rules[0]);
+  EXPECT_FALSE(ConfigParser::validate_upload_config(upload, error_msg));
+  EXPECT_NE(error_msg.find("Duplicate"), std::string::npos);
+}
+
 // ============================================================================
 // Parse Individual Sections Tests
 // ============================================================================
@@ -1123,6 +1447,79 @@ upload:
   EXPECT_EQ(config.upload.s3.region, "us-west-2");
   EXPECT_EQ(config.upload.retry.max_retries, 3);
   EXPECT_EQ(config.upload.num_workers, 4);
+}
+
+TEST_F(ConfigParserTest, ParseUploadPolicyConfig) {
+  const std::string yaml = R"(
+dataset:
+  path: /data
+subscriptions:
+  - name: /test
+    message_type: std_msgs/String
+upload:
+  enabled: true
+  s3:
+    bucket: policy-bucket
+  policy:
+    enabled: true
+    dry_run: true
+    staging_dir: /var/lib/axon/transfer/staging
+    staging_cleanup_age_hours: 24
+    staging_cleanup_interval_ms: 60000
+    rules:
+      - name: navigation-core
+        priority: 10
+        topics:
+          include_exact:
+            - /odom
+            - /tf
+          include_regex:
+            - "^/nav/.*"
+          exclude_exact:
+            - /debug/raw_pointcloud
+          exclude_regex: []
+        message_types:
+          include_exact:
+            - nav_msgs/Odometry
+          include_regex: []
+          exclude_exact: []
+          exclude_regex:
+            - "^debug_msgs/.*"
+        trigger:
+          on_task_complete: true
+          min_file_size_mb: 128
+          interval_sec: 300
+        bandwidth_limit_mbps: 20
+)";
+
+  ConfigParser parser;
+  RecorderConfig config;
+  ASSERT_TRUE(parser.load_from_string(yaml, config));
+
+  ASSERT_TRUE(config.upload.policy.enabled);
+  EXPECT_TRUE(config.upload.policy.dry_run);
+  EXPECT_EQ(config.upload.policy.staging_dir, "/var/lib/axon/transfer/staging");
+  EXPECT_EQ(config.upload.policy.staging_cleanup_age_hours, 24);
+  EXPECT_EQ(config.upload.policy.staging_cleanup_interval_ms, 60000);
+  ASSERT_EQ(config.upload.policy.rules.size(), 1);
+  const auto& rule = config.upload.policy.rules[0];
+  EXPECT_EQ(rule.name, "navigation-core");
+  EXPECT_EQ(rule.priority, 10);
+  ASSERT_EQ(rule.topics.include_exact.size(), 2);
+  EXPECT_EQ(rule.topics.include_exact[0], "/odom");
+  ASSERT_EQ(rule.topics.include_regex.size(), 1);
+  EXPECT_EQ(rule.topics.include_regex[0], "^/nav/.*");
+  ASSERT_EQ(rule.message_types.include_exact.size(), 1);
+  EXPECT_EQ(rule.message_types.include_exact[0], "nav_msgs/Odometry");
+  ASSERT_EQ(rule.message_types.exclude_regex.size(), 1);
+  EXPECT_EQ(rule.message_types.exclude_regex[0], "^debug_msgs/.*");
+  EXPECT_TRUE(rule.trigger.on_task_complete);
+  EXPECT_DOUBLE_EQ(rule.trigger.min_file_size_mb, 128.0);
+  EXPECT_EQ(rule.trigger.interval_sec, 300);
+  EXPECT_DOUBLE_EQ(rule.bandwidth_limit_mbps, 20.0);
+
+  std::string error_msg;
+  EXPECT_TRUE(ConfigParser::validate_upload_config(config.upload, error_msg));
 }
 
 // ============================================================================

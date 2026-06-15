@@ -40,7 +40,7 @@ class WsRpcClient;
 struct QueuedMessage {
   std::string topic_name;
   std::string message_type;
-  uint64_t timestamp_ns;
+  uint64_t timestamp_ns = 0;
   std::vector<uint8_t> data;
 
   QueuedMessage() = default;
@@ -80,6 +80,28 @@ struct SubscriptionConfig {
 
   // Optional ROS QoS overrides. Empty fields keep the middleware default.
   RosQosConfig qos;
+
+  // Required subscriptions cannot be removed from the resolved topic set and
+  // must pass topic policy validation.
+  bool required = false;
+
+  // Regex selector expanded from middleware topic discovery before recording
+  // starts. Exact topic_name subscriptions keep static priority.
+  std::string topic_regex;
+};
+
+struct DiscoveredTopicInfo {
+  std::string topic_name;
+  std::vector<std::string> message_types;
+};
+
+struct ResolvedTopicConfig {
+  std::string topic_name;
+  std::string message_type;
+  std::string source = "static";
+  bool required = false;
+  RosQosConfig qos;
+  SubscriptionConfig subscription;
 };
 
 /**
@@ -119,8 +141,23 @@ struct WriterBatchConfig {
   bool enabled = false;
   size_t max_messages = 256;
   size_t max_bytes = 8 * 1024 * 1024;
-  int flush_interval_ms = 20;
-  size_t queue_capacity = 4096;
+  int flush_interval_ms = 10;
+  size_t queue_capacity = 8192;
+};
+
+struct TopicPolicyConfig {
+  std::vector<std::string> allow_exact;
+  std::vector<std::string> allow_regex;
+  std::vector<std::string> deny_exact;
+  std::vector<std::string> deny_regex;
+
+  bool has_allow_rules() const {
+    return !allow_exact.empty() || !allow_regex.empty();
+  }
+
+  bool empty() const {
+    return allow_exact.empty() && allow_regex.empty() && deny_exact.empty() && deny_regex.empty();
+  }
 };
 
 /**
@@ -133,6 +170,7 @@ struct RecordingConfig {
   std::string profile = "ros2";
   std::string compression = "zstd";
   WriterBatchConfig writer_batch;
+  TopicPolicyConfig topic_policy;
   // Compression preset used by recorder YAML/CLI (applies to both zstd and lz4).
   // 0=Default, 1=Fastest, 2=Fast, 3=Default, 4=Slow, >=5=Slowest.
   // NOT the native zstd/lz4 1-19 / 1-12 range.
@@ -184,6 +222,42 @@ struct RetryConfig {
   bool jitter = true;
 };
 
+struct UploadPolicyFilterSet {
+  std::vector<std::string> include_exact;
+  std::vector<std::string> include_regex;
+  std::vector<std::string> exclude_exact;
+  std::vector<std::string> exclude_regex;
+
+  bool empty() const {
+    return include_exact.empty() && include_regex.empty() && exclude_exact.empty() &&
+           exclude_regex.empty();
+  }
+};
+
+struct UploadPolicyTriggerConfig {
+  bool on_task_complete = true;
+  double min_file_size_mb = 0.0;
+  int interval_sec = 0;
+};
+
+struct UploadPolicyRuleConfig {
+  std::string name;
+  int priority = 0;
+  UploadPolicyFilterSet topics;
+  UploadPolicyFilterSet message_types;
+  UploadPolicyTriggerConfig trigger;
+  double bandwidth_limit_mbps = 0.0;
+};
+
+struct UploadPolicyConfig {
+  bool enabled = false;
+  bool dry_run = false;
+  std::string staging_dir = "/var/lib/axon/transfer/staging";
+  int staging_cleanup_age_hours = 168;
+  int staging_cleanup_interval_ms = 3600000;
+  std::vector<UploadPolicyRuleConfig> rules;
+};
+
 /**
  * Edge upload configuration
  */
@@ -191,6 +265,7 @@ struct UploadConfig {
   bool enabled = false;
   S3Config s3;
   RetryConfig retry;
+  UploadPolicyConfig policy;
   int num_workers = 2;
   std::string state_db_path = "/axon/transfer/transfer_state.db";
   bool delete_after_upload = true;
@@ -230,6 +305,7 @@ enum class RpcMode { HTTP_SERVER, WS_CLIENT };
 struct WsClientConfig {
   std::string url;                            // WebSocket server URL (e.g., ws://keystone:8090/rpc)
   std::string auth_token = "";                // Optional JWT token for handshake
+  std::string auth_token_file = "";           // Optional token file; preferred over auth_token
   int reconnect_initial_delay_ms = 1000;      // Initial reconnect delay
   double reconnect_backoff_multiplier = 2.0;  // Backoff multiplier
   int reconnect_max_delay_ms = 60000;         // Maximum reconnect delay
@@ -270,6 +346,12 @@ struct HttpServerConfig {
   std::string host = "0.0.0.0";  // Bind address (0.0.0.0 for all interfaces)
   uint16_t port = 8080;          // Port number
   std::string auth_token = "";   // Authentication token (empty = no authentication required)
+  std::string auth_token_file = "";
+};
+
+struct SecurityConfig {
+  bool strict_local_http = false;
+  CallbackAllowlistConfig callback_allowlist;
 };
 
 /**
@@ -320,6 +402,7 @@ struct RecorderConfig {
   // RPC configuration (HTTP server or WebSocket client mode)
   RpcModeConfig rpc;
   HttpServerConfig http_server;  // Kept for backward compatibility
+  SecurityConfig security;
 };
 
 /**
@@ -415,7 +498,7 @@ public:
    * Set task configuration for metadata injection
    * Must be called before start() to enable metadata
    */
-  void set_task_config(const TaskConfig& config);
+  bool set_task_config(const TaskConfig& config);
 
   /**
    * Get task configuration (if set)
@@ -555,7 +638,12 @@ private:
   /**
    * Build per-session subscriptions by applying task-scoped overrides.
    */
-  std::vector<SubscriptionConfig> build_session_subscriptions() const;
+  std::optional<std::vector<SubscriptionConfig>> build_session_subscriptions();
+
+  nlohmann::json list_resolved_topics_json() const;
+  bool subscribe_topic_from_rpc(const nlohmann::json& params, nlohmann::json& result);
+  bool unsubscribe_topic_from_rpc(const nlohmann::json& params, nlohmann::json& result);
+  nlohmann::json topic_policy_status_json() const;
 
   /**
    * Subscriptions active for the current recording session.
@@ -586,6 +674,19 @@ private:
    * Get subscription configuration for a topic
    */
   const SubscriptionConfig* get_subscription_config(const std::string& topic_name) const;
+  const SubscriptionConfig* find_config_subscription(const std::string& topic_name) const;
+  std::optional<std::vector<DiscoveredTopicInfo>> discover_topics(
+    std::string* error_msg = nullptr
+  ) const;
+  std::optional<std::string> discover_topic_message_type(
+    const std::string& topic_name, std::string* error_msg = nullptr
+  ) const;
+  bool topic_allowed_by_policy_locked(const std::string& topic_name, std::string* reason) const;
+  bool validate_required_topics_allowed_by_policy_locked(std::string* error_msg) const;
+  bool reset_pending_resolved_topics_locked(const TaskConfig& config, std::string* error_msg);
+  void sync_task_topics_from_resolved_locked();
+  nlohmann::json resolved_topics_json_locked() const;
+  nlohmann::json topic_policy_status_json_locked() const;
 
   /**
    * Pause/resume helpers that keep the recorded timeline contiguous.
@@ -672,6 +773,12 @@ private:
 
   // Subscriptions resolved for the active session, including task QoS overrides.
   std::vector<SubscriptionConfig> current_session_subscriptions_;
+  bool current_session_subscriptions_initialized_ = false;
+
+  // Pending topic set that can be adjusted while a task is READY. It freezes
+  // into current_session_subscriptions_ when begin/start transitions to RECORDING.
+  bool pending_resolved_topics_initialized_ = false;
+  std::vector<ResolvedTopicConfig> pending_resolved_topics_;
 
   // Worker thread pool manages per-topic workers
   // Use unique_ptr with placement new for late initialization with custom config
@@ -712,6 +819,10 @@ private:
   bool last_session_sidecar_generated_ = false;
   std::string last_session_sidecar_path_;
   std::string last_session_checksum_;
+  WorkerThreadPool::WriterBatchStatsSnapshot last_session_writer_batch_stats_;
+  std::string last_session_writer_health_state_ = "normal";
+  std::string last_session_writer_stall_state_ = "normal";
+  bool last_session_writer_stall_suspected_ = false;
   bool last_session_incident_bundle_enabled_ = false;
   bool last_session_incident_bundle_created_ = false;
   std::string last_session_incident_bundle_path_;

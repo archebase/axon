@@ -45,6 +45,10 @@ protected:
       return current_config_.has_value() ? &current_config_.value() : nullptr;
     };
 
+    callbacks.get_last_error = [this]() -> std::string {
+      return last_error_;
+    };
+
     return callbacks;
   }
 
@@ -59,11 +63,13 @@ protected:
     clear_config_called = false;
     quit_called = false;
     last_task_id.clear();
+    last_error_.clear();
   }
 
   std::string current_state_;
   nlohmann::json test_stats_;
   std::optional<TaskConfig> current_config_;
+  std::string last_error_;
 
   // Track callback invocations
   std::atomic<bool> begin_recording_called;
@@ -805,6 +811,154 @@ TEST_F(RpcHandlersTest, BatchBeginReportsPerTaskResults) {
   ASSERT_EQ(2, response.data["results"].size());
   EXPECT_TRUE(response.data["results"][0]["success"]);
   EXPECT_FALSE(response.data["results"][1]["success"]);
+}
+
+TEST_F(RpcHandlersTest, ListResolvedTopicsSuccess) {
+  RpcCallbacks callbacks = create_mock_callbacks();
+  callbacks.list_resolved_topics = []() -> nlohmann::json {
+    return nlohmann::json::array(
+      {{{"topic", "/odom"},
+        {"message_type", "nav_msgs/msg/Odometry"},
+        {"source", "static"},
+        {"required", false},
+        {"qos", nlohmann::json::object()}}}
+    );
+  };
+
+  RpcResponse response = handle_rpc_list_resolved_topics(callbacks, nlohmann::json::object());
+
+  EXPECT_TRUE(response.success);
+  EXPECT_EQ("Resolved topics retrieved successfully", response.message);
+  ASSERT_EQ(response.data["resolved_topics"].size(), 1);
+  EXPECT_EQ("/odom", response.data["resolved_topics"][0]["topic"]);
+}
+
+TEST_F(RpcHandlersTest, SubscribeTopicRequiresReadyState) {
+  RpcCallbacks callbacks = create_mock_callbacks();
+  callbacks.subscribe_topic = [](const nlohmann::json&, nlohmann::json&) -> bool {
+    return true;
+  };
+
+  RpcResponse response = handle_rpc_subscribe_topic(callbacks, {{"topic", "/odom"}});
+
+  EXPECT_FALSE(response.success);
+  EXPECT_EQ("subscribe_topic is only allowed in READY state", response.message);
+  EXPECT_EQ("idle", response.data["state"]);
+}
+
+TEST_F(RpcHandlersTest, DynamicTopicEditsRejectRecordingAndPausedStates) {
+  RpcCallbacks callbacks = create_mock_callbacks();
+  bool subscribe_called = false;
+  bool unsubscribe_called = false;
+  callbacks.subscribe_topic = [&](const nlohmann::json&, nlohmann::json&) -> bool {
+    subscribe_called = true;
+    return true;
+  };
+  callbacks.unsubscribe_topic = [&](const nlohmann::json&, nlohmann::json&) -> bool {
+    unsubscribe_called = true;
+    return true;
+  };
+
+  for (const std::string state : {"recording", "paused"}) {
+    current_state_ = state;
+
+    RpcResponse subscribe = handle_rpc_subscribe_topic(
+      callbacks, {{"topic", "/odom"}, {"message_type", "nav_msgs/Odometry"}}
+    );
+    EXPECT_FALSE(subscribe.success);
+    EXPECT_EQ("subscribe_topic is only allowed in READY state", subscribe.message);
+    EXPECT_EQ(state, subscribe.data["state"]);
+
+    RpcResponse unsubscribe = handle_rpc_unsubscribe_topic(callbacks, {{"topic", "/odom"}});
+    EXPECT_FALSE(unsubscribe.success);
+    EXPECT_EQ("unsubscribe_topic is only allowed in READY state", unsubscribe.message);
+    EXPECT_EQ(state, unsubscribe.data["state"]);
+  }
+
+  EXPECT_FALSE(subscribe_called);
+  EXPECT_FALSE(unsubscribe_called);
+}
+
+TEST_F(RpcHandlersTest, SubscribeTopicValidatesParams) {
+  current_state_ = "ready";
+  RpcCallbacks callbacks = create_mock_callbacks();
+
+  RpcResponse missing = handle_rpc_subscribe_topic(callbacks, nlohmann::json::object());
+  EXPECT_FALSE(missing.success);
+  EXPECT_EQ("Missing required parameter: topic", missing.message);
+
+  RpcResponse bad_type =
+    handle_rpc_subscribe_topic(callbacks, {{"topic", "/odom"}, {"message_type", 42}});
+  EXPECT_FALSE(bad_type.success);
+  EXPECT_EQ("message_type must be a string", bad_type.message);
+
+  RpcResponse bad_qos =
+    handle_rpc_subscribe_topic(callbacks, {{"topic", "/odom"}, {"qos", "best_effort"}});
+  EXPECT_FALSE(bad_qos.success);
+  EXPECT_EQ("qos must be an object", bad_qos.message);
+}
+
+TEST_F(RpcHandlersTest, SubscribeTopicSuccess) {
+  current_state_ = "ready";
+  RpcCallbacks callbacks = create_mock_callbacks();
+  callbacks.subscribe_topic = [](const nlohmann::json& params, nlohmann::json& result) -> bool {
+    EXPECT_EQ("/camera/image_raw", params["topic"]);
+    EXPECT_EQ("sensor_msgs/msg/Image", params["message_type"]);
+    result["resolved_topics"] = nlohmann::json::array(
+      {{{"topic", "/camera/image_raw"},
+        {"message_type", "sensor_msgs/msg/Image"},
+        {"source", "manual"},
+        {"required", false},
+        {"qos", {{"depth", 4}}}}}
+    );
+    return true;
+  };
+
+  RpcResponse response = handle_rpc_subscribe_topic(
+    callbacks,
+    {{"topic", "/camera/image_raw"},
+     {"message_type", "sensor_msgs/msg/Image"},
+     {"qos", {{"depth", 4}}}}
+  );
+
+  EXPECT_TRUE(response.success);
+  EXPECT_EQ("Topic subscribed successfully", response.message);
+  EXPECT_EQ("ready", response.data["state"]);
+  ASSERT_EQ(response.data["resolved_topics"].size(), 1);
+  EXPECT_EQ("manual", response.data["resolved_topics"][0]["source"]);
+}
+
+TEST_F(RpcHandlersTest, UnsubscribeTopicSuccess) {
+  current_state_ = "ready";
+  RpcCallbacks callbacks = create_mock_callbacks();
+  callbacks.unsubscribe_topic = [](const nlohmann::json& params, nlohmann::json& result) -> bool {
+    EXPECT_EQ("/debug/raw_pointcloud", params["topic"]);
+    result["resolved_topics"] = nlohmann::json::array();
+    return true;
+  };
+
+  RpcResponse response =
+    handle_rpc_unsubscribe_topic(callbacks, {{"topic", "/debug/raw_pointcloud"}});
+
+  EXPECT_TRUE(response.success);
+  EXPECT_EQ("Topic unsubscribed successfully", response.message);
+  EXPECT_EQ("ready", response.data["state"]);
+  EXPECT_TRUE(response.data["resolved_topics"].empty());
+}
+
+TEST_F(RpcHandlersTest, UnsubscribeTopicCallbackFailureUsesLastError) {
+  current_state_ = "ready";
+  last_error_ = "Topic is not in resolved topic set: /missing";
+  RpcCallbacks callbacks = create_mock_callbacks();
+  callbacks.unsubscribe_topic = [](const nlohmann::json&, nlohmann::json&) -> bool {
+    return false;
+  };
+
+  RpcResponse response = handle_rpc_unsubscribe_topic(callbacks, {{"topic", "/missing"}});
+
+  EXPECT_FALSE(response.success);
+  EXPECT_EQ("Topic is not in resolved topic set: /missing", response.message);
+  EXPECT_EQ("ready", response.data["state"]);
 }
 
 TEST_F(RpcHandlersTest, GetAndSetLogLevels) {

@@ -285,6 +285,7 @@ nlohmann::json IncidentDebugBundleWriter::safe_recorder_config_json(
 
   j["rpc"]["mode"] = config->rpc.mode == RpcMode::WS_CLIENT ? "ws_client" : "http_server";
   j["rpc"]["ws_client"]["url"] = config->rpc.ws_client.url;
+  j["rpc"]["ws_client"]["auth_token_file"] = config->rpc.ws_client.auth_token_file;
   j["rpc"]["ws_client"]["ping_interval_ms"] = config->rpc.ws_client.ping_interval_ms;
   j["rpc"]["ws_client"]["ping_timeout_ms"] = config->rpc.ws_client.ping_timeout_ms;
   j["rpc"]["ws_client"]["time_gap_check_enabled"] = config->rpc.ws_client.time_gap_check_enabled;
@@ -295,6 +296,18 @@ nlohmann::json IncidentDebugBundleWriter::safe_recorder_config_json(
   j["rpc"]["ws_client"]["time_gap_max_round_trip_ms"] =
     config->rpc.ws_client.time_gap_max_round_trip_ms;
   j["rpc"]["ws_client"]["time_gap_stale_after_ms"] = config->rpc.ws_client.time_gap_stale_after_ms;
+
+  j["http_server"]["host"] = config->http_server.host;
+  j["http_server"]["port"] = config->http_server.port;
+  j["http_server"]["auth_token_file"] = config->http_server.auth_token_file;
+
+  j["security"]["strict_local_http"] = config->security.strict_local_http;
+  j["security"]["callback_allowlist"]["allowed_schemes"] =
+    config->security.callback_allowlist.allowed_schemes;
+  j["security"]["callback_allowlist"]["allowed_hosts"] =
+    config->security.callback_allowlist.allowed_hosts;
+  j["security"]["callback_allowlist"]["allowed_path_prefixes"] =
+    config->security.callback_allowlist.allowed_path_prefixes;
 
   j["incident_bundle"]["enabled"] = config->incident_bundle.enabled;
   j["incident_bundle"]["directory"] = config->incident_bundle.directory;

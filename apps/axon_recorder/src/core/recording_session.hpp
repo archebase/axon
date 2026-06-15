@@ -218,6 +218,11 @@ public:
    */
   void set_sidecar_json_enabled(bool enabled);
 
+  /**
+   * Set writer health summary to persist in the optional sidecar.
+   */
+  void set_writer_health_summary(const WriterHealthSummary& summary);
+
   bool sidecar_json_enabled() const {
     return sidecar_json_enabled_;
   }

@@ -113,6 +113,12 @@ nlohmann::json WebSocketRpcHandler::route_action(
     return handle_rpc_batch_finish(callbacks_, params).to_json();
   } else if (action == "cancel_batch") {
     return handle_rpc_batch_cancel(callbacks_, params).to_json();
+  } else if (action == "list_resolved_topics") {
+    return handle_rpc_list_resolved_topics(callbacks_, params).to_json();
+  } else if (action == "subscribe_topic") {
+    return handle_rpc_subscribe_topic(callbacks_, params).to_json();
+  } else if (action == "unsubscribe_topic") {
+    return handle_rpc_unsubscribe_topic(callbacks_, params).to_json();
   } else if (action == "get_log_levels") {
     return handle_rpc_get_log_levels(callbacks_, params).to_json();
   } else if (action == "set_log_levels") {

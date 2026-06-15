@@ -69,6 +69,9 @@ public:
   // Get list of subscribed topics
   std::vector<std::string> get_subscribed_topics() const;
 
+  // Return currently visible ROS2 topic/type metadata as JSON.
+  std::string discover_topics_json() const;
+
   // Get the ROS2 node (for advanced usage)
   rclcpp::Node::SharedPtr get_node() {
     return node_;

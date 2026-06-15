@@ -419,6 +419,10 @@ void RecordingSession::set_sidecar_json_enabled(bool enabled) {
   sidecar_json_enabled_ = enabled;
 }
 
+void RecordingSession::set_writer_health_summary(const WriterHealthSummary& summary) {
+  metadata_injector_.set_writer_health_summary(summary);
+}
+
 std::string RecordingSession::get_sidecar_path() const {
   return metadata_injector_.get_sidecar_path();
 }

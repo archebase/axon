@@ -315,7 +315,7 @@ std::vector<SchemaResolver::ParsedType> SchemaResolver::extract_dependencies(
     std::string effective_line = line;
     size_t comment_pos = effective_line.find('#');
     if (comment_pos != std::string::npos) {
-      effective_line = effective_line.substr(0, comment_pos);
+      effective_line.resize(comment_pos);
     }
 
     // Trim whitespace
@@ -343,7 +343,7 @@ std::vector<SchemaResolver::ParsedType> SchemaResolver::extract_dependencies(
     // Strip array notation: "Type[]" → "Type", "Type[10]" → "Type"
     size_t bracket_pos = type_str.find('[');
     if (bracket_pos != std::string::npos) {
-      type_str = type_str.substr(0, bracket_pos);
+      type_str.resize(bracket_pos);
     }
 
     // Skip primitive types

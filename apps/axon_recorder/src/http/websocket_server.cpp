@@ -167,7 +167,11 @@ void WebSocketServer::on_accept(beast::error_code ec, tcp::socket&& socket) {
 
   // Create and start session
   auto session = std::make_shared<WebSocketSession>(
-    std::move(socket), client_id, config_.ping_interval_ms, config_.ping_timeout_ms
+    std::move(socket),
+    client_id,
+    config_.ping_interval_ms,
+    config_.ping_timeout_ms,
+    LocalRpcAuthConfig{config_.auth_token}
   );
 
   // Set message handler

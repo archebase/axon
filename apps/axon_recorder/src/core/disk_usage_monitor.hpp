@@ -83,7 +83,7 @@ struct DiskCleanupResult {
 
 class DiskUsageMonitor {
 public:
-  DiskUsageMonitor(DiskUsageLimitConfig limits, std::vector<DiskUsagePathConfig> paths);
+  DiskUsageMonitor(const DiskUsageLimitConfig& limits, std::vector<DiskUsagePathConfig> paths);
 
   DiskUsageSnapshot snapshot(uint64_t current_task_bytes = 0) const;
 

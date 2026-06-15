@@ -173,6 +173,16 @@ private:
   std::optional<TaskConfig> cached_config_;
 };
 
+struct CallbackAllowlistConfig {
+  std::vector<std::string> allowed_schemes;
+  std::vector<std::string> allowed_hosts;
+  std::vector<std::string> allowed_path_prefixes;
+
+  bool empty() const {
+    return allowed_schemes.empty() && allowed_hosts.empty() && allowed_path_prefixes.empty();
+  }
+};
+
 }  // namespace recorder
 }  // namespace axon
 
