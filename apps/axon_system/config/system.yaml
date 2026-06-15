@@ -33,7 +33,8 @@ monitored_processes:
       - /var/lib/axon/agent/*_recorder.pid
     rpc:
       type: http
-      url: http://127.0.0.1:8080/rpc/state
+      url: http://127.0.0.1:8080/rpc/status
+      auth_token_file: /var/lib/axon/secrets/recorder_http.token
       timeout_ms: 350
   - id: transfer
     executable: axon-transfer
@@ -56,6 +57,76 @@ alerts:
       threshold: 90
       for_sec: 120
       severity: warning
+    - id: disk_recording_low_warning
+      metric: disk.available_bytes
+      labels:
+        path_id: recording_data
+      op: lt
+      threshold: 53687091200  # 50 GiB
+      for_sec: 120
+      severity: warning
+    - id: disk_recording_low_critical
+      metric: disk.available_bytes
+      labels:
+        path_id: recording_data
+      op: lt
+      threshold: 21474836480  # 20 GiB
+      for_sec: 30
+      severity: critical
+    - id: recorder_writer_topic_queue_pressure
+      metric: process.recorder.health.writer_health.queue_pressure.max_utilization_percent
+      op: ge
+      threshold: 80
+      for_sec: 60
+      severity: warning
+    - id: recorder_writer_topic_queue_critical
+      metric: process.recorder.health.writer_health.queue_pressure.max_utilization_percent
+      op: ge
+      threshold: 95
+      for_sec: 30
+      severity: critical
+    - id: recorder_writer_batch_queue_pressure
+      metric: process.recorder.health.writer_health.writer_queue.utilization_percent
+      op: ge
+      threshold: 80
+      for_sec: 60
+      severity: warning
+    - id: recorder_writer_batch_queue_critical
+      metric: process.recorder.health.writer_health.writer_queue.utilization_percent
+      op: ge
+      threshold: 95
+      for_sec: 30
+      severity: critical
+    - id: recorder_writer_drop_rate
+      metric: process.recorder.health.writer_health.drops.drop_rate_per_sec
+      op: gt
+      threshold: 0
+      for_sec: 60
+      severity: warning
+    - id: recorder_writer_drop_ratio_critical
+      metric: process.recorder.health.writer_health.drops.drop_ratio
+      op: ge
+      threshold: 0.01
+      for_sec: 60
+      severity: critical
+    - id: recorder_writer_queue_overflow_critical
+      metric: process.recorder.health.writer_health.writer_queue.queue_overflows
+      op: gt
+      threshold: 0
+      for_sec: 30
+      severity: critical
+    - id: recorder_writer_stall
+      metric: process.recorder.health.writer_health.writer_stall.max_write_duration_ms
+      op: ge
+      threshold: 1000
+      for_sec: 60
+      severity: warning
+    - id: recorder_writer_stall_critical
+      metric: process.recorder.health.writer_health.writer_stall.max_write_duration_ms
+      op: ge
+      threshold: 5000
+      for_sec: 30
+      severity: critical
     - id: recorder_unavailable
       process_id: recorder
       status: unavailable

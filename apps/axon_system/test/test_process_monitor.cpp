@@ -60,12 +60,17 @@ struct HttpFixtureServer {
 };
 
 HttpFixtureServer start_http_response_server(
-  const std::string& body, http::status status = http::status::ok
+  const std::string& body, http::status status = http::status::ok,
+  const std::string& expected_authorization = "", bool check_authorization = false
 ) {
   std::promise<std::uint16_t> port_promise;
   auto port_future = port_promise.get_future();
 
-  std::thread server_thread([body, status, promise = std::move(port_promise)]() mutable {
+  std::thread server_thread([body,
+                             status,
+                             expected_authorization,
+                             check_authorization,
+                             promise = std::move(port_promise)]() mutable {
     bool promise_satisfied = false;
     try {
       boost::asio::io_context io_context;
@@ -86,10 +91,20 @@ HttpFixtureServer start_http_response_server(
         return;
       }
 
-      http::response<http::string_body> response{status, request.version()};
+      http::status response_status = status;
+      std::string response_body = body;
+      if (check_authorization || !expected_authorization.empty()) {
+        const std::string authorization(request[http::field::authorization]);
+        if (authorization != expected_authorization) {
+          response_status = http::status::unauthorized;
+          response_body = R"({"success":false,"message":"unauthorized"})";
+        }
+      }
+
+      http::response<http::string_body> response{response_status, request.version()};
       response.set(http::field::server, "axon-system-test");
       response.set(http::field::content_type, "application/json");
-      response.body() = body;
+      response.body() = response_body;
       response.prepare_payload();
       http::write(socket, response, ec);
       socket.shutdown(tcp::socket::shutdown_both, ec);
@@ -167,6 +182,9 @@ int main() {
     write_process(proc, 200, "axon-transfer", 7, 3, 900, 30, 1024, 2048);
     write_process(proc, 300, "other-process", 1, 1, 1100, 5, 0, 0);
     write_process(proc, 400, "axon-rpc-test", 3, 2, 1200, 15, 512, 1024);
+    write_process(proc, 500, "axon-rpc-status", 4, 2, 1300, 18, 256, 512);
+    write_process(proc, 600, "axon-rpc-auth", 5, 3, 1400, 19, 128, 256);
+    write_process(proc, 700, "axon-rpc-missing-auth", 6, 4, 1500, 20, 64, 128);
     write_file(agent / "demo_transfer.pid", "200\n");
     write_file(agent / "wrong_recorder.pid", "300\n");
     write_file(agent / "stale_transfer.pid", "999\n");
@@ -174,6 +192,20 @@ int main() {
 
     auto rpc_failure_server = start_http_response_server(
       R"({"success":false,"message":"recorder error","data":{"state":"ERROR"}})"
+    );
+    auto rpc_status_server = start_http_response_server(
+      R"({"success":true,"message":"ok","data":{"state":"recording","writer_health":{"queue_pressure":{"max_utilization_percent":82.5},"drops":{"drop_rate_per_sec":0.25},"writer_queue":{"queue_overflows":0,"utilization_percent":10.0},"writer_stall":{"max_write_duration_ms":1200.0}}}})"
+    );
+    const auto recorder_token_file = root / "secrets" / "recorder_http.token";
+    write_file(recorder_token_file, "recorder-token\n");
+    auto rpc_auth_server = start_http_response_server(
+      R"({"success":true,"message":"ok","data":{"state":"ready"}})",
+      http::status::ok,
+      "Bearer recorder-token"
+    );
+    const auto missing_token_file = root / "secrets" / "missing_recorder_http.token";
+    auto rpc_missing_auth_file_server = start_http_response_server(
+      R"({"success":true,"message":"ok","data":{"state":"ready"}})", http::status::ok, "", true
     );
 
     axon::system::ProcessMonitorOptions options;
@@ -191,7 +223,47 @@ int main() {
        {},
        {},
        axon::system::ProcessHttpProbeConfig{
-         "http", "http://127.0.0.1:" + std::to_string(rpc_failure_server.port) + "/rpc/state", 350
+         "http",
+         "http://127.0.0.1:" + std::to_string(rpc_failure_server.port) + "/rpc/state",
+         350,
+         "",
+         {},
+       }},
+      {"rpc_status",
+       "axon-rpc-status",
+       {},
+       {},
+       {},
+       axon::system::ProcessHttpProbeConfig{
+         "http",
+         "http://127.0.0.1:" + std::to_string(rpc_status_server.port) + "/rpc/status",
+         350,
+         "",
+         {},
+       }},
+      {"rpc_auth",
+       "axon-rpc-auth",
+       {},
+       {},
+       {},
+       axon::system::ProcessHttpProbeConfig{
+         "http",
+         "http://127.0.0.1:" + std::to_string(rpc_auth_server.port) + "/rpc/status",
+         350,
+         "",
+         recorder_token_file,
+       }},
+      {"rpc_missing_auth_file",
+       "axon-rpc-missing-auth",
+       {},
+       {},
+       {},
+       axon::system::ProcessHttpProbeConfig{
+         "http",
+         "http://127.0.0.1:" + std::to_string(rpc_missing_auth_file_server.port) + "/rpc/status",
+         350,
+         "",
+         missing_token_file,
        }},
     };
 
@@ -248,6 +320,62 @@ int main() {
     );
     require(
       first["rpc_failed"]["message"].get<std::string>() == "recorder error", "rpc failure message"
+    );
+    require(first["rpc_status"]["status"].get<std::string>() == "healthy", "rpc status health");
+    require(
+      first["rpc_status"]["health"]["state"].get<std::string>() == "recording",
+      "rpc status should expose recorder state"
+    );
+    require(
+      first["rpc_status"]["health"]["writer_health"]["queue_pressure"]["max_utilization_percent"]
+          .get<double>() == 82.5,
+      "rpc status should expose writer health"
+    );
+    require(first["rpc_auth"]["status"].get<std::string>() == "healthy", "rpc auth health");
+    require(first["rpc_auth"]["health"]["auth"]["configured"].get<bool>(), "rpc auth configured");
+    require(first["rpc_auth"]["health"]["auth"]["loaded"].get<bool>(), "rpc auth loaded");
+    require(
+      first["rpc_auth"]["health"]["auth"]["source"].get<std::string>() == "token_file",
+      "rpc auth source"
+    );
+    require(
+      first["rpc_auth"]["health"]["auth"]["token_file"].get<std::string>() ==
+        recorder_token_file.string(),
+      "rpc auth token file"
+    );
+    require(
+      first["rpc_auth"].dump().find("recorder-token") == std::string::npos, "rpc auth token leaked"
+    );
+    require(
+      first["rpc_missing_auth_file"]["status"].get<std::string>() == "healthy",
+      "missing auth file should not block unauthenticated probe"
+    );
+    require(
+      first["rpc_missing_auth_file"]["health"]["http_reachable"].get<bool>(),
+      "missing auth file probe should still reach HTTP"
+    );
+    require(
+      first["rpc_missing_auth_file"]["health"]["auth"]["configured"].get<bool>(),
+      "missing auth file configured"
+    );
+    require(
+      first["rpc_missing_auth_file"]["health"]["auth"]["loaded"].get<bool>() == false,
+      "missing auth file should not load"
+    );
+    require(
+      first["rpc_missing_auth_file"]["health"]["auth"]["source"].get<std::string>() == "token_file",
+      "missing auth file source"
+    );
+    require(
+      first["rpc_missing_auth_file"]["health"]["auth"]["token_file"].get<std::string>() ==
+        missing_token_file.string(),
+      "missing auth file path"
+    );
+    require(
+      first["rpc_missing_auth_file"]["health"]["auth"]["error"].get<std::string>().find(
+        missing_token_file.string()
+      ) != std::string::npos,
+      "missing auth file error"
     );
 
     std::this_thread::sleep_for(std::chrono::milliseconds(10));

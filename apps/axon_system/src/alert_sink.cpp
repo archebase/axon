@@ -74,7 +74,7 @@ bool parse_http_url(const std::string& url, HttpUrl* parsed, std::string* error)
   return true;
 }
 
-std::string trim_ascii_whitespace(std::string value) {
+std::string trim_ascii_whitespace(const std::string& value) {
   const auto first = value.find_first_not_of(" \t\r\n");
   if (first == std::string::npos) {
     return "";

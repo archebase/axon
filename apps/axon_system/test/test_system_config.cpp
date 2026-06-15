@@ -78,7 +78,10 @@ int main() {
         "\n"
         "    rpc:\n"
         "      type: http\n"
-        "      url: http://127.0.0.1:8080/rpc/state\n"
+        "      url: http://127.0.0.1:8080/rpc/status\n"
+        "      auth_token_file: " +
+        (root / "recorder-http.token").string() +
+        "\n"
         "      timeout_ms: 250\n"
         "  - id: transfer\n"
         "    executable: axon-transfer\n"
@@ -102,6 +105,20 @@ int main() {
         "      status: unavailable\n"
         "      for_sec: 10\n"
         "      severity: critical\n"
+        "    - id: disk_recording_low_warning\n"
+        "      metric: disk.available_bytes\n"
+        "      labels:\n"
+        "        path_id: recording_data\n"
+        "      op: lt\n"
+        "      threshold: 53687091200\n"
+        "      for_sec: 120\n"
+        "      severity: warning\n"
+        "    - id: recorder_writer_stall\n"
+        "      metric: process.recorder.health.writer_health.writer_stall.max_write_duration_ms\n"
+        "      op: gt\n"
+        "      threshold: 1000\n"
+        "      for_sec: 30\n"
+        "      severity: warning\n"
     );
 
     auto config = axon::system::default_system_config();
@@ -121,6 +138,10 @@ int main() {
     require(config.process_options.targets.at(0).id == "recorder", "process target id");
     require(config.process_options.targets.at(0).rpc.has_value(), "process target rpc");
     require(config.process_options.targets.at(0).rpc->timeout_ms == 250, "process rpc timeout");
+    require(
+      config.process_options.targets.at(0).rpc->auth_token_file == root / "recorder-http.token",
+      "process rpc auth token file"
+    );
     require(config.alert_options.evaluate_interval_ms == 4500, "alert cadence");
     require(config.alert_options.sinks.size() == 2, "alert sink count");
     require(config.alert_options.sinks.at(1).type == "ops_http", "ops_http type");
@@ -128,8 +149,18 @@ int main() {
       config.alert_options.sinks.at(1).url == "http://127.0.0.1:18080/ops/alerts", "ops_http url"
     );
     require(config.alert_options.sinks.at(1).timeout_ms == 1234, "ops_http timeout");
-    require(config.alert_options.rules.size() == 1, "alert rule count");
+    require(config.alert_options.rules.size() == 3, "alert rule count");
     require(config.alert_options.rules.at(0).severity == "critical", "alert severity");
+    require(config.alert_options.rules.at(1).metric == "disk.available_bytes", "disk alert metric");
+    require(
+      config.alert_options.rules.at(1).labels.at("path_id") == "recording_data",
+      "disk alert path label"
+    );
+    require(
+      config.alert_options.rules.at(2).metric ==
+        "process.recorder.health.writer_health.writer_stall.max_write_duration_ms",
+      "writer alert metric"
+    );
 
     write_file(config_path, "server:\n  port: 70000\n");
     config = axon::system::default_system_config();

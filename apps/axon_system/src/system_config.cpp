@@ -126,6 +126,12 @@ bool parse_process_rpc(const YAML::Node& node, ProcessTargetConfig* target, std:
   if (node["timeout_ms"]) {
     rpc.timeout_ms = node["timeout_ms"].as<int>();
   }
+  if (node["auth_token"]) {
+    rpc.auth_token = node["auth_token"].as<std::string>();
+  }
+  if (node["auth_token_file"]) {
+    rpc.auth_token_file = node["auth_token_file"].as<std::string>();
+  }
   target->rpc = rpc;
   return true;
 }
@@ -177,7 +183,7 @@ bool is_supported_alert_sink_type(const std::string& type) {
 
 bool is_supported_alert_metric(const std::string& metric) {
   return metric.rfind("memory.", 0) == 0 || metric.rfind("cpu.", 0) == 0 ||
-         metric.rfind("disk.", 0) == 0;
+         metric.rfind("disk.", 0) == 0 || metric.rfind("process.", 0) == 0;
 }
 
 bool is_supported_alert_op(const std::string& op) {
