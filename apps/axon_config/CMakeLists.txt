@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(axon_config VERSION 0.4.0 LANGUAGES CXX)
+project(axon_config VERSION 0.5.0 LANGUAGES CXX)
 
 # =============================================================================
 # Installation Configuration
@@ -83,6 +83,10 @@ set(SOURCES axon_config.cpp commands.cpp config_cache.cpp http_client.cpp)
 add_executable(axon_config ${SOURCES})
 
 axon_set_position_independent_code(axon_config)
+target_compile_definitions(
+    axon_config
+    PRIVATE AXON_CONFIG_VERSION="${PROJECT_VERSION}"
+)
 
 # Link against axon_mcap which includes MCAP implementation
 target_link_libraries(axon_config PRIVATE axon_mcap CURL::libcurl)

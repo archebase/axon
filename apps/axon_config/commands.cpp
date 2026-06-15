@@ -25,6 +25,10 @@
 
 #include "http_client.hpp"
 
+#ifndef AXON_CONFIG_VERSION
+#define AXON_CONFIG_VERSION "0.5.0"
+#endif
+
 namespace axon {
 namespace config {
 
@@ -42,10 +46,18 @@ constexpr const char* kRegisterPath = "/api/v1/devices/register";
 constexpr const char* kRobotTypesPathPrefix = "/api/v1/robot_types";
 constexpr const char* kDeviceStateFilename = "device.json";
 constexpr const char* kRegistrationStatusFilename = "registration_status.json";
+constexpr const char* kDefaultCallbackPathPrefix = "/api/axon/callbacks/";
 
 struct RegistrationContext {
   nlohmann::json device_state;
   std::unordered_map<std::string, std::string> values;
+  std::string ws_client_auth_token;
+  std::string ws_client_auth_token_file;
+};
+
+struct KeystoneBaseUrlParts {
+  std::string host_port;
+  std::string path;
 };
 
 bool is_blank(const std::string& value) {
@@ -192,6 +204,14 @@ std::string json_string_or_empty(const nlohmann::json& object, const std::string
   return json_scalar_to_string(object[key]);
 }
 
+std::string take_json_string_or_empty(nlohmann::json& object, const std::string& key) {
+  const std::string value = json_string_or_empty(object, key);
+  if (object.is_object()) {
+    object.erase(key);
+  }
+  return value;
+}
+
 std::string websocket_url_from_http_base(const std::string& base_url) {
   std::string value = trim_trailing_slashes(base_url);
   if (starts_with(value, "https://")) {
@@ -205,6 +225,78 @@ std::string websocket_url_from_http_base(const std::string& base_url) {
 
 std::string append_url_path(const std::string& base_url, const std::string& path) {
   return trim_trailing_slashes(base_url) + path;
+}
+
+KeystoneBaseUrlParts parse_keystone_base_url_parts(const std::string& base_url) {
+  KeystoneBaseUrlParts parts;
+  const size_t scheme = base_url.find("://");
+  const size_t authority_begin = scheme == std::string::npos ? 0 : scheme + 3;
+  const size_t authority_end = base_url.find_first_of("/?#", authority_begin);
+
+  std::string authority = base_url.substr(
+    authority_begin,
+    authority_end == std::string::npos ? std::string::npos : authority_end - authority_begin
+  );
+  const size_t userinfo = authority.rfind('@');
+  if (userinfo != std::string::npos) {
+    authority = authority.substr(userinfo + 1);
+  }
+  parts.host_port = authority;
+
+  if (authority_end != std::string::npos && base_url[authority_end] == '/') {
+    const size_t path_end = base_url.find_first_of("?#", authority_end);
+    parts.path = base_url.substr(
+      authority_end, path_end == std::string::npos ? std::string::npos : path_end - authority_end
+    );
+  }
+  return parts;
+}
+
+std::string keystone_callback_path_prefix(const std::string& base_url) {
+  std::string base_path = parse_keystone_base_url_parts(base_url).path;
+  if (base_path.empty() || base_path == "/") {
+    return kDefaultCallbackPathPrefix;
+  }
+  while (base_path.size() > 1 && base_path.back() == '/') {
+    base_path.pop_back();
+  }
+  return base_path + kDefaultCallbackPathPrefix;
+}
+
+void add_callback_allowlist_context(nlohmann::json& state, const std::string& keystone_url) {
+  if (keystone_url.empty()) {
+    return;
+  }
+
+  nlohmann::json callback_allowlist =
+    state.contains("callback_allowlist") && state["callback_allowlist"].is_object()
+      ? state["callback_allowlist"]
+      : nlohmann::json::object();
+  const KeystoneBaseUrlParts parts = parse_keystone_base_url_parts(keystone_url);
+  const std::string existing_host = json_string_or_empty(callback_allowlist, "allowed_host");
+  const std::string top_level_host = json_string_or_empty(state, "keystone_callback_allowed_host");
+  const std::string allowed_host = existing_host.empty()
+                                     ? (top_level_host.empty() ? parts.host_port : top_level_host)
+                                     : existing_host;
+  const std::string existing_path = json_string_or_empty(callback_allowlist, "allowed_path_prefix");
+  const std::string top_level_path =
+    json_string_or_empty(state, "keystone_callback_allowed_path_prefix");
+  const std::string allowed_path_prefix =
+    existing_path.empty()
+      ? (top_level_path.empty() ? keystone_callback_path_prefix(keystone_url) : top_level_path)
+      : existing_path;
+
+  if (!allowed_host.empty()) {
+    callback_allowlist["allowed_host"] = allowed_host;
+    state["keystone_callback_allowed_host"] = allowed_host;
+  }
+  if (!allowed_path_prefix.empty()) {
+    callback_allowlist["allowed_path_prefix"] = allowed_path_prefix;
+    state["keystone_callback_allowed_path_prefix"] = allowed_path_prefix;
+  }
+  if (!callback_allowlist.empty()) {
+    state["callback_allowlist"] = callback_allowlist;
+  }
 }
 
 std::string redact_url_userinfo(const std::string& url) {
@@ -285,6 +377,21 @@ bool build_registration_context_from_state(
     return false;
   }
 
+  const std::string ws_client_auth_token =
+    trim_copy(take_json_string_or_empty(state, "ws_client_auth_token"));
+  std::string ws_client_auth_token_file =
+    trim_copy(take_json_string_or_empty(state, "ws_client_auth_token_file"));
+  if (!ws_client_auth_token.empty()) {
+    if (ws_client_auth_token_file.empty()) {
+      ws_client_auth_token_file = options.ws_client_token_file;
+    }
+    if (ws_client_auth_token_file.empty()) {
+      error = "ws_client_auth_token_file is required when Keystone returns ws_client_auth_token";
+      return false;
+    }
+    state["ws_client_auth_token_file"] = ws_client_auth_token_file;
+  }
+
   if (!json_has_scalar(state, "factory") && !options.factory.empty()) {
     state["factory"] = options.factory;
   }
@@ -296,6 +403,7 @@ bool build_registration_context_from_state(
   if (!normalized_keystone_url.empty()) {
     state["keystone_url"] = normalized_keystone_url;
   }
+  add_callback_allowlist_context(state, normalized_keystone_url);
   if (update_registered_at || !json_has_scalar(state, "registered_at")) {
     state["registered_at"] = utc_now_iso8601();
   }
@@ -324,6 +432,12 @@ bool build_registration_context_from_state(
   context.device_state = state;
   context.values.clear();
   flatten_context_values(context, state);
+  context.ws_client_auth_token = ws_client_auth_token;
+  context.ws_client_auth_token_file = ws_client_auth_token_file;
+  context.values["ws_client_auth_token_file"] =
+    ws_client_auth_token.empty() ? "" : ws_client_auth_token_file;
+  context.values["rpc_ws_client_auth_token_file"] = context.values["ws_client_auth_token_file"];
+  context.values["rpc.ws_client.auth_token_file"] = context.values["ws_client_auth_token_file"];
 
   const std::string robot_type = json_string_or_empty(state, "robot_type");
   if (!robot_type.empty()) {
@@ -713,6 +827,33 @@ bool write_device_state(
   if (!write_text_file_atomic(output_path, context.device_state.dump(2) + "\n", error)) {
     return false;
   }
+  std::cerr << "Wrote " << output_path.string() << std::endl;
+  return true;
+}
+
+bool write_ws_client_token_file_if_present(const RegistrationContext& context, std::string& error) {
+  if (context.ws_client_auth_token.empty()) {
+    return true;
+  }
+  if (context.ws_client_auth_token_file.empty()) {
+    error = "ws_client auth token file path is empty";
+    return false;
+  }
+
+  const fs::path output_path(context.ws_client_auth_token_file);
+  if (!write_text_file_atomic(output_path, context.ws_client_auth_token + "\n", error)) {
+    return false;
+  }
+
+  std::error_code ec;
+  fs::permissions(
+    output_path, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace, ec
+  );
+  if (ec) {
+    error = "failed to set permissions on " + output_path.string() + ": " + ec.message();
+    return false;
+  }
+
   std::cerr << "Wrote " << output_path.string() << std::endl;
   return true;
 }
@@ -1157,6 +1298,16 @@ int Commands::register_device(const RegisterOptions& options) {
       return 1;
     }
 
+    std::string token_error;
+    if (!write_ws_client_token_file_if_present(context, token_error)) {
+      const nlohmann::json status = build_registration_status(
+        options, keystone_url, "failed", "token_write_error", token_error
+      );
+      warn_if_status_write_fails(options.config_dir, status, "ws_client token write failure");
+      std::cerr << "Error: " << token_error << std::endl;
+      return 1;
+    }
+
     std::string state_error;
     if (!write_device_state(options, context, state_error)) {
       const nlohmann::json status = build_registration_status(
@@ -1187,7 +1338,9 @@ int Commands::register_device(const RegisterOptions& options) {
     }
 
     if (!response.body.empty()) {
-      std::cout << response.body << std::endl;
+      std::cout << (context.ws_client_auth_token.empty() ? response.body
+                                                         : context.device_state.dump())
+                << std::endl;
     } else {
       std::cout << "Device registered." << std::endl;
     }
@@ -1252,6 +1405,10 @@ int Commands::execute(int argc, char* argv[]) {
 
   if (command.empty() || command == "help" || command == "-h" || command == "--help") {
     print_usage();
+    return 0;
+  }
+  if (command == "--version" || command == "version") {
+    std::cout << "axon-config version " << AXON_CONFIG_VERSION << std::endl;
     return 0;
   }
 
@@ -1468,6 +1625,10 @@ bool Commands::parse_register_args(
       const char* value = require_value(arg);
       if (value == nullptr) return false;
       options.config_dir = value;
+    } else if (arg == "--ws-client-token-file") {
+      const char* value = require_value(arg);
+      if (value == nullptr) return false;
+      options.ws_client_token_file = value;
     } else if (arg == "--skip-config-download") {
       options.fetch_configs = false;
     } else if (arg == "--timeout") {
@@ -1591,6 +1752,7 @@ void Commands::print_usage() {
   std::cout << "  --incremental, -i    Incremental scan (only changed files)" << std::endl;
   std::cout << "  --force, -f         Skip confirmation prompt (for scripts)" << std::endl;
   std::cout << "  --verbose, -v       Verbose output" << std::endl;
+  std::cout << "  --version           Show version information" << std::endl;
   std::cout << std::endl;
   std::cout << "Examples:" << std::endl;
   std::cout << "  axon_config register --factory \"Factory Shanghai\" --robot-type SynGloves "
@@ -1616,6 +1778,9 @@ void Commands::print_register_usage() {
             << std::endl;
   std::cout << "  --config-dir DIR      Directory for device.json, templates, and rendered configs "
                "(default: /etc/axon)"
+            << std::endl;
+  std::cout << "  --ws-client-token-file PATH"
+               "  Where to write Keystone ws_client token if returned"
             << std::endl;
   std::cout << "  --skip-config-download"
                "  Register only; do not fetch recorder/transfer templates"

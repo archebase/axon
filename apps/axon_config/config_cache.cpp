@@ -160,7 +160,7 @@ ConfigCache::ScanResult ConfigCache::scan(bool incremental) {
   std::unordered_map<std::string, ConfigCache::FileMeta> current_files;
 
   // Scan all files in config directory
-  Status scan_status_val = scan_directory(config_dir_, "", current_files);
+  Status scan_status_val = scan_directory(config_dir_, current_files);
   if (scan_status_val != Status::Ok) {
     result.status = scan_status_val;
     result.message = "Failed to scan config directory: " + std::string(strerror(errno));
@@ -288,8 +288,7 @@ ConfigCache::ScanResult ConfigCache::scan(bool incremental) {
 }
 
 ConfigCache::Status ConfigCache::scan_directory(
-  const std::string& dir, const std::string& base_path,
-  std::unordered_map<std::string, ConfigCache::FileMeta>& file_map
+  const std::string& dir, std::unordered_map<std::string, ConfigCache::FileMeta>& file_map
 ) {
   try {
     for (auto it = fs::recursive_directory_iterator(dir); it != fs::recursive_directory_iterator();
@@ -604,10 +603,9 @@ bool Confirmation::prompt(const std::string& prompt, bool force) {
   return input == "yes";
 }
 
-bool Confirmation::prompt(
-  const std::string& prompt, bool force, std::chrono::seconds /* timeout */
-) {
-  // Simplified implementation - timeout not implemented for now
+bool Confirmation::prompt(const std::string& prompt, bool force, std::chrono::seconds timeout) {
+  (void)timeout;
+  // Current CLI confirmations are interactive; keep this overload as a compatibility shim.
   return Confirmation::prompt(prompt, force);
 }
 
