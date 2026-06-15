@@ -38,8 +38,25 @@ Content-Type: application/json
 ```
 
 On success, Keystone returns `201 Created`, `axon-config` persists the registration state to
-`/etc/axon/device.json`, and prints the JSON response to stdout. On failure, `axon-config`
-prints the HTTP status and response body to stderr and exits non-zero.
+`/etc/axon/device.json`, and prints the JSON response to stdout. If the response contains a
+`ws_client_auth_token`, the printed and persisted registration state is sanitized so the token
+content is never echoed. On failure, `axon-config` prints the HTTP status and response body to
+stderr and exits non-zero.
+
+Keystone may include these optional fields to provision recorder `ws_client` authentication:
+
+```json
+{
+  "ws_client_auth_token": "opaque-token-issued-by-keystone",
+  "ws_client_auth_token_file": "/var/lib/axon/secrets/ws_client.token"
+}
+```
+
+`ws_client_auth_token` is written atomically to `ws_client_auth_token_file` with mode `0600`.
+If Keystone omits `ws_client_auth_token_file`, `axon-config` uses
+`/var/lib/axon/secrets/ws_client.token`, or the path provided by
+`--ws-client-token-file`. The token value is removed from `device.json`, status output, template
+context, and command stdout; only the token file path is persisted.
 
 After a successful registration, `register` downloads runtime config templates from Keystone:
 
@@ -69,11 +86,33 @@ robot_id: "{{ robot_id }}"
 keystone_url: "{{ keystone_url }}"
 recorder_rpc_url: "{{ recorder_rpc_url }}"
 transfer_ws_url: "{{ transfer_ws_url }}"
+ws_client_auth_token_file: "{{ ws_client_auth_token_file }}"
+keystone_callback_allowed_host: "{{ keystone_callback_allowed_host }}"
+keystone_callback_allowed_path_prefix: "{{ keystone_callback_allowed_path_prefix }}"
 ```
 
 Nested JSON values can also be addressed with dotted names, for example
-`{{ endpoints.transfer_ws_url }}`. Unknown placeholders fail the command and leave
-existing rendered configs unchanged.
+`{{ endpoints.transfer_ws_url }}` or `{{ callback_allowlist.allowed_host }}`.
+Unknown placeholders fail the command and leave existing rendered configs
+unchanged.
+
+Recorder templates can opt in to callback URL restrictions with the derived
+Keystone callback values:
+
+```yaml
+security:
+  callback_allowlist:
+    allowed_hosts:
+      - "{{ keystone_callback_allowed_host }}"
+    allowed_path_prefixes:
+      - "{{ keystone_callback_allowed_path_prefix }}"
+```
+
+`keystone_callback_allowed_host` is derived from the Keystone base URL host and
+optional port, with URL userinfo stripped. `keystone_callback_allowed_path_prefix`
+defaults to `/api/axon/callbacks/`; if the Keystone base URL includes a path such
+as `http://keystone.local/tenant-a`, the derived prefix becomes
+`/tenant-a/api/axon/callbacks/`.
 
 The repository samples are Keystone-ready starting points:
 

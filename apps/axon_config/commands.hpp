@@ -21,6 +21,7 @@ struct RegisterOptions {
   std::string robot_type;
   std::string keystone_url;
   std::string config_dir = "/etc/axon";
+  std::string ws_client_token_file = "/var/lib/axon/secrets/ws_client.token";
   long timeout_seconds = 10;
   bool fetch_configs = true;
 };

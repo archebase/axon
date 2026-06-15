@@ -318,6 +318,16 @@ TEST(CommandsExecuteTest, HandlesUnknownCommand) {
   EXPECT_EQ(result, 1);  // unknown command returns error
 }
 
+TEST(CommandsExecuteTest, HandlesVersionCommand) {
+  Commands commands;
+  char argv0[] = "axon_config";
+  char argv1[] = "--version";
+  char* argv[] = {argv0, argv1};
+  int result = commands.execute(2, argv);
+
+  EXPECT_EQ(result, 0);
+}
+
 TEST(CommandsRegisterTest, BuildsKeystoneRegisterPayload) {
   EXPECT_EQ(
     Commands::build_register_payload_for_test("Factory Shanghai", "SynGloves"),
@@ -439,6 +449,62 @@ TEST(CommandsRegisterTest, PostsRegistrationRequestToKeystone) {
   EXPECT_FALSE(status.contains("error_message"));
   EXPECT_FALSE(fs::exists(config_dir / "templates" / "recorder.yaml.tpl"));
   EXPECT_FALSE(fs::exists(config_dir / "recorder.yaml"));
+
+  fs::remove_all(config_dir);
+}
+
+TEST(CommandsRegisterTest, WritesWsClientTokenFromRegistrationResponse) {
+  unsetenv("AXON_KEYSTONE_URL");
+  MockKeystoneServer server(
+    201,
+    "{\"device_id\":\"AB-F0001-T0003-000001\",\"factory\":\"Factory Shanghai\","
+    "\"robot_type\":\"SynGloves\",\"robot_type_id\":\"3\","
+    "\"ws_client_auth_token\":\"super-secret-token\"}"
+  );
+  fs::path config_dir = make_register_temp_dir("axon_register_ws_token");
+  const fs::path token_path = config_dir / "secrets" / "ws_client.token";
+
+  Commands commands;
+  std::vector<std::string> args = {
+    "axon_config",
+    "register",
+    "--factory",
+    "Factory Shanghai",
+    "--robot-type",
+    "SynGloves",
+    "--keystone-url",
+    server.url(),
+    "--config-dir",
+    config_dir.string(),
+    "--ws-client-token-file",
+    token_path.string(),
+    "--skip-config-download",
+  };
+  std::vector<char*> argv;
+  for (auto& arg : args) {
+    argv.push_back(arg.data());
+  }
+
+  testing::internal::CaptureStdout();
+  EXPECT_EQ(commands.execute(static_cast<int>(argv.size()), argv.data()), 0);
+  const std::string output = testing::internal::GetCapturedStdout();
+  server.wait();
+  EXPECT_EQ(output.find("super-secret-token"), std::string::npos);
+
+  EXPECT_EQ(read_text_file(token_path), "super-secret-token\n");
+  const auto token_perms = fs::status(token_path).permissions();
+  EXPECT_NE((token_perms & fs::perms::owner_read), fs::perms::none);
+  EXPECT_NE((token_perms & fs::perms::owner_write), fs::perms::none);
+  EXPECT_EQ((token_perms & fs::perms::group_read), fs::perms::none);
+  EXPECT_EQ((token_perms & fs::perms::others_read), fs::perms::none);
+
+  const std::string device_body = read_text_file(config_dir / "device.json");
+  EXPECT_EQ(device_body.find("super-secret-token"), std::string::npos);
+  const auto device = nlohmann::json::parse(device_body);
+  EXPECT_EQ(device.at("ws_client_auth_token_file"), token_path.string());
+
+  const std::string status_body = read_text_file(config_dir / "registration_status.json");
+  EXPECT_EQ(status_body.find("super-secret-token"), std::string::npos);
 
   fs::remove_all(config_dir);
 }
@@ -691,7 +757,12 @@ TEST(CommandsRegisterTest, DownloadsRecorderAndTransferConfigsAfterRegistration)
        "robot_model: \"{{ robot_model }}\"\n"
        "robot_id: \"{{ robot_id }}\"\n"
        "rpc_url: \"{{ recorder_rpc_url }}\"\n"
-       "nested_rpc_url: \"{{ endpoints.recorder_rpc_url }}\"\n"},
+       "nested_rpc_url: \"{{ endpoints.recorder_rpc_url }}\"\n"
+       "ws_token_file: \"{{ ws_client_auth_token_file }}\"\n"
+       "callback_host: \"{{ keystone_callback_allowed_host }}\"\n"
+       "callback_host_nested: \"{{ callback_allowlist.allowed_host }}\"\n"
+       "callback_path_prefix: \"{{ keystone_callback_allowed_path_prefix }}\"\n"
+       "callback_path_prefix_nested: \"{{ callback_allowlist.allowed_path_prefix }}\"\n"},
       {200,
        "factory_id: \"{{ factory_id }}\"\n"
        "robot_type_id: \"{{ robot_type_id }}\"\n"
@@ -702,6 +773,131 @@ TEST(CommandsRegisterTest, DownloadsRecorderAndTransferConfigsAfterRegistration)
   fs::path config_dir = make_register_temp_dir("axon_register_config");
   std::ofstream(config_dir / "recorder.yaml") << "old_recorder: true\n";
   std::ofstream(config_dir / "transfer.yaml") << "old_transfer: true\n";
+  const std::string keystone_url = server.url() + "/tenant-a";
+
+  Commands commands;
+  std::vector<std::string> args = {
+    "axon_config",
+    "register",
+    "--factory",
+    "Factory Shanghai",
+    "--robot-type",
+    "SynGloves",
+    "--keystone-url",
+    keystone_url,
+    "--config-dir",
+    config_dir.string(),
+  };
+  std::vector<char*> argv;
+  for (auto& arg : args) {
+    argv.push_back(arg.data());
+  }
+
+  EXPECT_EQ(commands.execute(static_cast<int>(argv.size()), argv.data()), 0);
+  server.wait();
+
+  EXPECT_EQ(server.request_count(), 3);
+  EXPECT_NE(server.request(0).find("POST /tenant-a/api/v1/devices/register "), std::string::npos);
+  EXPECT_NE(
+    server.request(1).find("GET /tenant-a/api/v1/robot_types/3/configs/recorder.yaml "),
+    std::string::npos
+  );
+  EXPECT_NE(
+    server.request(2).find("GET /tenant-a/api/v1/robot_types/3/configs/transfer.yaml "),
+    std::string::npos
+  );
+
+  const std::string callback_host = server.url().substr(std::string("http://").size());
+  const std::string callback_path_prefix = "/tenant-a/api/axon/callbacks/";
+  const std::string ws_base = "ws://" + callback_host + "/tenant-a";
+
+  EXPECT_EQ(
+    read_text_file(config_dir / "templates" / "recorder.yaml.tpl"),
+    "device_id: \"{{ device_id }}\"\n"
+    "robot_model: \"{{ robot_model }}\"\n"
+    "robot_id: \"{{ robot_id }}\"\n"
+    "rpc_url: \"{{ recorder_rpc_url }}\"\n"
+    "nested_rpc_url: \"{{ endpoints.recorder_rpc_url }}\"\n"
+    "ws_token_file: \"{{ ws_client_auth_token_file }}\"\n"
+    "callback_host: \"{{ keystone_callback_allowed_host }}\"\n"
+    "callback_host_nested: \"{{ callback_allowlist.allowed_host }}\"\n"
+    "callback_path_prefix: \"{{ keystone_callback_allowed_path_prefix }}\"\n"
+    "callback_path_prefix_nested: \"{{ callback_allowlist.allowed_path_prefix }}\"\n"
+  );
+  EXPECT_EQ(
+    read_text_file(config_dir / "templates" / "transfer.yaml.tpl"),
+    "factory_id: \"{{ factory_id }}\"\n"
+    "robot_type_id: \"{{ robot_type_id }}\"\n"
+    "ws_url: \"{{ transfer_ws_url }}\"\n"
+    "keystone_url: \"{{ keystone_url }}\"\n"
+  );
+  EXPECT_EQ(
+    read_text_file(config_dir / "recorder.yaml"),
+    "device_id: \"AB-F0001-T0003-000001\"\n"
+    "robot_model: \"SynGloves\"\n"
+    "robot_id: \"9\"\n"
+    "rpc_url: \"" +
+      ws_base +
+      "/rpc\"\n"
+      "nested_rpc_url: \"" +
+      ws_base +
+      "/rpc\"\n"
+      "ws_token_file: \"\"\n"
+      "callback_host: \"" +
+      callback_host +
+      "\"\n"
+      "callback_host_nested: \"" +
+      callback_host +
+      "\"\n"
+      "callback_path_prefix: \"" +
+      callback_path_prefix +
+      "\"\n"
+      "callback_path_prefix_nested: \"" +
+      callback_path_prefix + "\"\n"
+  );
+  EXPECT_EQ(
+    read_text_file(config_dir / "transfer.yaml"),
+    "factory_id: \"1\"\n"
+    "robot_type_id: \"3\"\n"
+    "ws_url: \"" +
+      ws_base +
+      "/transfer\"\n"
+      "keystone_url: \"" +
+      keystone_url + "\"\n"
+  );
+
+  const auto device = nlohmann::json::parse(read_text_file(config_dir / "device.json"));
+  EXPECT_EQ(device.at("device_id"), "AB-F0001-T0003-000001");
+  EXPECT_EQ(device.at("factory_id"), "1");
+  EXPECT_EQ(device.at("robot_id"), "9");
+  EXPECT_EQ(device.at("keystone_url"), keystone_url);
+  EXPECT_EQ(device.at("endpoints").at("recorder_rpc_url"), ws_base + "/rpc");
+  EXPECT_EQ(device.at("endpoints").at("transfer_ws_url"), ws_base + "/transfer");
+  EXPECT_EQ(device.at("keystone_callback_allowed_host"), callback_host);
+  EXPECT_EQ(device.at("keystone_callback_allowed_path_prefix"), callback_path_prefix);
+  EXPECT_EQ(device.at("callback_allowlist").at("allowed_host"), callback_host);
+  EXPECT_EQ(device.at("callback_allowlist").at("allowed_path_prefix"), callback_path_prefix);
+
+  fs::remove_all(config_dir);
+}
+
+TEST(CommandsRegisterTest, PreservesCallbackAllowlistValuesFromKeystoneResponse) {
+  unsetenv("AXON_KEYSTONE_URL");
+  MockKeystoneServer server(
+    std::vector<MockHttpResponse>{
+      {201,
+       "{\"device_id\":\"AB-F0001-T0003-000001\",\"robot_type_id\":\"3\","
+       "\"callback_allowlist\":{\"allowed_host\":\"callbacks.keystone.local:9443\","
+       "\"allowed_path_prefix\":\"/callbacks/recorder/\"}}"},
+      {200,
+       "callback_host: \"{{ keystone_callback_allowed_host }}\"\n"
+       "callback_host_nested: \"{{ callback_allowlist.allowed_host }}\"\n"
+       "callback_path_prefix: \"{{ keystone_callback_allowed_path_prefix }}\"\n"
+       "callback_path_prefix_nested: \"{{ callback_allowlist.allowed_path_prefix }}\"\n"},
+      {200, "transfer_device: \"{{ device_id }}\"\n"},
+    }
+  );
+  fs::path config_dir = make_register_temp_dir("axon_register_callback_override");
 
   Commands commands;
   std::vector<std::string> args = {
@@ -724,61 +920,102 @@ TEST(CommandsRegisterTest, DownloadsRecorderAndTransferConfigsAfterRegistration)
   EXPECT_EQ(commands.execute(static_cast<int>(argv.size()), argv.data()), 0);
   server.wait();
 
-  EXPECT_EQ(server.request_count(), 3);
-  EXPECT_NE(server.request(0).find("POST /api/v1/devices/register "), std::string::npos);
-  EXPECT_NE(
-    server.request(1).find("GET /api/v1/robot_types/3/configs/recorder.yaml "), std::string::npos
-  );
-  EXPECT_NE(
-    server.request(2).find("GET /api/v1/robot_types/3/configs/transfer.yaml "), std::string::npos
-  );
-
-  const std::string ws_base = "ws://" + server.url().substr(std::string("http://").size());
-
-  EXPECT_EQ(
-    read_text_file(config_dir / "templates" / "recorder.yaml.tpl"),
-    "device_id: \"{{ device_id }}\"\n"
-    "robot_model: \"{{ robot_model }}\"\n"
-    "robot_id: \"{{ robot_id }}\"\n"
-    "rpc_url: \"{{ recorder_rpc_url }}\"\n"
-    "nested_rpc_url: \"{{ endpoints.recorder_rpc_url }}\"\n"
-  );
-  EXPECT_EQ(
-    read_text_file(config_dir / "templates" / "transfer.yaml.tpl"),
-    "factory_id: \"{{ factory_id }}\"\n"
-    "robot_type_id: \"{{ robot_type_id }}\"\n"
-    "ws_url: \"{{ transfer_ws_url }}\"\n"
-    "keystone_url: \"{{ keystone_url }}\"\n"
-  );
   EXPECT_EQ(
     read_text_file(config_dir / "recorder.yaml"),
-    "device_id: \"AB-F0001-T0003-000001\"\n"
-    "robot_model: \"SynGloves\"\n"
-    "robot_id: \"9\"\n"
-    "rpc_url: \"" +
-      ws_base +
-      "/rpc\"\n"
-      "nested_rpc_url: \"" +
-      ws_base + "/rpc\"\n"
-  );
-  EXPECT_EQ(
-    read_text_file(config_dir / "transfer.yaml"),
-    "factory_id: \"1\"\n"
-    "robot_type_id: \"3\"\n"
-    "ws_url: \"" +
-      ws_base +
-      "/transfer\"\n"
-      "keystone_url: \"" +
-      server.url() + "\"\n"
+    "callback_host: \"callbacks.keystone.local:9443\"\n"
+    "callback_host_nested: \"callbacks.keystone.local:9443\"\n"
+    "callback_path_prefix: \"/callbacks/recorder/\"\n"
+    "callback_path_prefix_nested: \"/callbacks/recorder/\"\n"
   );
 
   const auto device = nlohmann::json::parse(read_text_file(config_dir / "device.json"));
-  EXPECT_EQ(device.at("device_id"), "AB-F0001-T0003-000001");
-  EXPECT_EQ(device.at("factory_id"), "1");
-  EXPECT_EQ(device.at("robot_id"), "9");
-  EXPECT_EQ(device.at("keystone_url"), server.url());
-  EXPECT_EQ(device.at("endpoints").at("recorder_rpc_url"), ws_base + "/rpc");
-  EXPECT_EQ(device.at("endpoints").at("transfer_ws_url"), ws_base + "/transfer");
+  EXPECT_EQ(device.at("keystone_callback_allowed_host"), "callbacks.keystone.local:9443");
+  EXPECT_EQ(device.at("keystone_callback_allowed_path_prefix"), "/callbacks/recorder/");
+  EXPECT_EQ(device.at("callback_allowlist").at("allowed_host"), "callbacks.keystone.local:9443");
+  EXPECT_EQ(device.at("callback_allowlist").at("allowed_path_prefix"), "/callbacks/recorder/");
+
+  fs::remove_all(config_dir);
+}
+
+TEST(CommandsRegisterTest, RendersKeystoneReadyRecorderSecurityTemplate) {
+  unsetenv("AXON_KEYSTONE_URL");
+  MockKeystoneServer server(
+    std::vector<MockHttpResponse>{
+      {201,
+       "{\"device_id\":\"AB-F0001-T0003-000001\",\"robot_type_id\":\"3\","
+       "\"robot_id\":\"9\"}"},
+      {200,
+       "rpc:\n"
+       "  mode: ws_client\n"
+       "  ws_client:\n"
+       "    url: \"{{ recorder_rpc_url }}\"\n"
+       "    auth_token: \"\"\n"
+       "    auth_token_file: \"{{ ws_client_auth_token_file }}\"\n"
+       "security:\n"
+       "  strict_local_http: false\n"
+       "  callback_allowlist:\n"
+       "    allowed_schemes:\n"
+       "      - http\n"
+       "      - https\n"
+       "    allowed_hosts:\n"
+       "      - \"{{ keystone_callback_allowed_host }}\"\n"
+       "    allowed_path_prefixes:\n"
+       "      - \"{{ keystone_callback_allowed_path_prefix }}\"\n"},
+      {200, "transfer_device: \"{{ device_id }}\"\n"},
+    }
+  );
+  fs::path config_dir = make_register_temp_dir("axon_register_recorder_security_template");
+  const std::string keystone_url = server.url() + "/tenant-b";
+
+  Commands commands;
+  std::vector<std::string> args = {
+    "axon_config",
+    "register",
+    "--factory",
+    "Factory Shanghai",
+    "--robot-type",
+    "SynGloves",
+    "--keystone-url",
+    keystone_url,
+    "--config-dir",
+    config_dir.string(),
+  };
+  std::vector<char*> argv;
+  for (auto& arg : args) {
+    argv.push_back(arg.data());
+  }
+
+  EXPECT_EQ(commands.execute(static_cast<int>(argv.size()), argv.data()), 0);
+  server.wait();
+
+  const std::string callback_host = server.url().substr(std::string("http://").size());
+  const std::string callback_path_prefix = "/tenant-b/api/axon/callbacks/";
+  const std::string ws_base = "ws://" + callback_host + "/tenant-b";
+
+  EXPECT_EQ(
+    read_text_file(config_dir / "recorder.yaml"),
+    "rpc:\n"
+    "  mode: ws_client\n"
+    "  ws_client:\n"
+    "    url: \"" +
+      ws_base +
+      "/rpc\"\n"
+      "    auth_token: \"\"\n"
+      "    auth_token_file: \"\"\n"
+      "security:\n"
+      "  strict_local_http: false\n"
+      "  callback_allowlist:\n"
+      "    allowed_schemes:\n"
+      "      - http\n"
+      "      - https\n"
+      "    allowed_hosts:\n"
+      "      - \"" +
+      callback_host +
+      "\"\n"
+      "    allowed_path_prefixes:\n"
+      "      - \"" +
+      callback_path_prefix + "\"\n"
+  );
 
   fs::remove_all(config_dir);
 }
@@ -977,7 +1214,9 @@ TEST(CommandsRefreshTest, RefreshesConfigsFromSavedDeviceState) {
       {200,
        "device_id: \"{{ device_id }}\"\n"
        "robot_id: \"{{ robot_id }}\"\n"
-       "rpc_url: \"{{ recorder_rpc_url }}\"\n"},
+       "rpc_url: \"{{ recorder_rpc_url }}\"\n"
+       "callback_host: \"{{ keystone_callback_allowed_host }}\"\n"
+       "callback_path_prefix: \"{{ keystone_callback_allowed_path_prefix }}\"\n"},
       {200,
        "factory: \"{{ factory }}\"\n"
        "robot_type: \"{{ robot_type }}\"\n"
@@ -1018,6 +1257,7 @@ TEST(CommandsRefreshTest, RefreshesConfigsFromSavedDeviceState) {
   server.wait();
 
   const std::string ws_base = "ws://" + server.url().substr(std::string("http://").size());
+  const std::string callback_host = server.url().substr(std::string("http://").size());
 
   EXPECT_EQ(server.request_count(), 2);
   EXPECT_NE(
@@ -1032,7 +1272,12 @@ TEST(CommandsRefreshTest, RefreshesConfigsFromSavedDeviceState) {
     "device_id: \"AB-F0001-T0003-000001\"\n"
     "robot_id: \"9\"\n"
     "rpc_url: \"" +
-      ws_base + "/rpc\"\n"
+      ws_base +
+      "/rpc\"\n"
+      "callback_host: \"" +
+      callback_host +
+      "\"\n"
+      "callback_path_prefix: \"/api/axon/callbacks/\"\n"
   );
   EXPECT_EQ(
     read_text_file(config_dir / "transfer.yaml"),

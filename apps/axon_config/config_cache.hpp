@@ -188,8 +188,7 @@ private:
    * Recursively scan directory for files
    */
   Status scan_directory(
-    const std::string& dir, const std::string& base_path,
-    std::unordered_map<std::string, FileMeta>& file_map
+    const std::string& dir, std::unordered_map<std::string, FileMeta>& file_map
   );
 
   /**
@@ -207,10 +206,10 @@ private:
    */
   struct FileChange {
     enum class Type { Unchanged, Added, Modified, Deleted };
-    Type type;
+    Type type = Type::Unchanged;
     std::string path;
-    uint64_t mtime;
-    uint64_t size;
+    uint64_t mtime = 0;
+    uint64_t size = 0;
   };
 
   std::vector<FileChange> detect_changes(
