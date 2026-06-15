@@ -854,7 +854,7 @@ GET / HTTP/1.1
 {
   "status": "ok",
   "service": "AxonRecorder",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "running": true,
   "state": "recording"
 }

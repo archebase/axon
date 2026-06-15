@@ -12,6 +12,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## [0.5.0] - 2026-06-11
+
+### Added
+- **security**: Add token-file based recorder `ws_client` authentication, local HTTP/WebSocket RPC authentication, generated local HTTP token files, secret directory provisioning, and callback URL allowlist controls.
+- **panel**: Route browser HTTP RPC and realtime state/stat updates through same-origin Panel server proxies that read the local recorder token file and inject Bearer authentication; direct browser WebSocket is now opt-in.
+- **panel**: Surface resolved-topic diagnostics, upload-policy skipped reasons, and recorder writer-health queue/drop/stall indicators in the statistics and task views.
+- **agent**: Allow recorder status probes to read the active robot profile's recorder HTTP token file, send Bearer authentication, and keep status output redacted.
+- **packaging**: Harden fresh `axon-recorder` `/etc/axon/recorder.yaml` defaults to loopback HTTP, package-managed recorder HTTP token file, and strict local browser-origin rules; wire `axon-panel.service` and `axon-start --with-panel` to the same token file.
+- **config**: Extend `axon_config register` with `ws_client` token-file writing; ROS1/ROS2 Keystone recorder templates now consume callback allowlist and token-file placeholders.
+- **transfer**: Add upload policy rules with topic/message-type filters, filtered MCAP artifact generation, dry-run/skipped metadata, filtered sidecars, staging cleanup, interval snapshots, priority scheduling, and process-wide/per-rule bandwidth limits.
+- **recorder**: Add ready-state topic discovery, topic allow/deny policy diagnostics, `topic_regex` expansion, resolved topic status/metadata, and WebSocket `config_applied` resolved-topic reporting.
+- **recorder**: Add writer throughput benchmark target, BufferPool/status observability, writer health state, writer queue pressure/drop/stall diagnostics, and mixed-topic writer batch profile recommendations.
+- **system**: Allow recorder process health probes to read an auth token file, preserving writer-health alerts when packaged recorder HTTP auth is enabled.
+- **uploader**: Add MinIO-backed bandwidth throttle integration coverage for fixed-size uploads.
+
+### Changed
+- **version**: Bump Axon release metadata to `0.5.0` across CMake, app/package versions, runtime fallbacks, and Debian changelogs.
+- **recorder**: Tune the default mixed-topic writer batch profile to `256` messages, `8 MiB`, `10 ms` flush interval, and `8192` central writer queue capacity.
+- **recorder**: Keep production queue-full behavior as drop-on-full while improving observability and burst tolerance instead of adding blocking/requeue modes.
+- **transfer**: Preserve aggregate bandwidth cap semantics when a top-level process-wide limit is configured; per-rule upload limits apply when the process-wide limiter is disabled.
+- **docs**: Update 0.5.0 workplan evidence, recorder config docs, release notes, and README highlights.
+
+### Fixed
+- **recorder**: Reject duplicate `WorkerThreadPool::create_topic_worker` registrations instead of accidentally starting an existing context before the pool lifecycle starts.
+- **recorder**: Prevent token and secret values from leaking through status, config templates, logs, or incident bundles.
+- **panel**: Make the StatePanel refresh action reload both recorder state and stats so writer/drop/queue diagnostics update immediately.
+- **transfer**: Avoid duplicate interval snapshot enqueue when source checksum/filter hash are unchanged, while allowing changed sources to generate new artifacts.
+- **packaging**: Create recorder secret storage during Debian post-install so token files can be written with restrictive permissions.
+- **packaging**: Ensure suffixed standalone recorder and transfer packages install their default configuration templates so fresh post-install config initialization works.
+- **packaging**: Keep UDP plugin package build/output directories isolated by output suffix and point plugin runtime dependencies at suffixed recorder packages.
+- **packaging**: Keep ROS1/ROS2 plugin package build/output directories isolated by output suffix and point plugin runtime dependencies at suffixed recorder packages.
+- **packaging**: Route the legacy UDP plugin build entry points through the distro-aware package script and report nested output directories in local all-package builds.
+- **packaging**: Make Docker package Make targets wait for parallel builds, propagate failures, and cover the full UDP Focal/Jammy/Noble plugin matrix.
+- **version**: Align the Python `axon-client` package metadata with the 0.5.0 release.
+- **python**: Restore `axon-client` exception and retry helper compatibility, including `ConfigError`, error codes, retry callbacks, and `max_attempts`/`max_retries` aliases.
+- **python**: Harden `axon-client` synchronous response parsing, request exception handling, base URL construction, and optional Zenoh status publisher behavior.
+- **python**: Harden `axon-client` async response parsing, health handling, timeout conversion, and async test coverage without relying on `aioresponses` internals.
+
+### Migration Notes
+- Fresh `axon-recorder` installs harden the generated local HTTP profile; existing `/etc/axon/recorder.yaml` files are left untouched and should be migrated deliberately.
+- ROS1/ROS2 Keystone recorder templates now consume callback allowlist and `ws_client.auth_token_file` placeholders; do not force strict local HTTP defaults until Keystone token lifecycle/templates, Panel/agent/proxy deployment paths, and at least one real robot profile rollout are verified.
+- Native local HTTPS RPC and recorder `wss://` Keystone connections are deferred; use loopback binding, token files, and Panel/agent/system local consumers for v0.5.0 local control-plane hardening.
+- Transfer policy filtering uploads derived artifacts, not modified recorder originals. Downstream systems should read uploaded artifact metadata to determine actual topics and filter hashes.
+- The recorder writer queue default is larger in 0.5.0; deployments with tight memory budgets should benchmark their own topic mix before reducing `recording.writer_batch.queue_capacity`.
+
 ## [0.4.0] - 2026-05-22
 
 ### Added
@@ -228,7 +273,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-[Unreleased]: https://github.com/ArcheBase/Axon/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/ArcheBase/Axon/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/ArcheBase/Axon/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/ArcheBase/Axon/compare/v0.3.4...v0.4.0
 [0.3.4]: https://github.com/ArcheBase/Axon/compare/v0.3.0...v0.3.4
 [0.3.0]: https://github.com/ArcheBase/Axon/compare/v0.2.1...v0.3.0

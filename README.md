@@ -6,7 +6,7 @@
 
 A high-performance, plugin-based data recorder with ROS1/ROS2 compatibility, fleet-ready RPC control, local operations services, and task-centric recording to MCAP format.
 
-**Current version:** 0.4.0
+**Current version:** 0.5.0
 
 ## Architecture
 
@@ -42,13 +42,14 @@ Server/Fleet Manager → Recording Services → State Machine → MCAP
 - **Operations Services**: Agent and system monitor services expose robot actions, process state, resources, and alerts
 - **Structured Logging**: Boost.Log with console/file/ROS sinks
 
-## Version 0.4.0 Highlights
+## Version 0.5.0 Highlights
 
-- **Sidecar-Optional Recording**: MCAP metadata remains embedded when JSON sidecar generation is disabled.
-- **MCAP-Only Upload**: `axon-transfer` can treat `<task_id>.mcap.done` as the completion signal instead of requiring `<task_id>.json`.
-- **Control Plane Expansion**: AxonPanel now includes robot config upload, scan, injection toggles, history, diffs, task batching, and log-level controls.
-- **Fleet Operations**: New `axon-agent` and `axon-system` services cover local action execution, managed process control, resource telemetry, and alerts.
-- **Diagnostics**: Recorder status and callbacks now report disk guard state, sidecar state, Keystone time gap, and optional incident debug bundles.
+- **Security Hardening**: Recorder `ws_client` and local HTTP/WebSocket RPC paths support token files, local token generation, secret storage, callback URL allowlists, and local Panel/agent Bearer-token consumers.
+- **Selective Topic Recording**: Ready-state topic subscribe/unsubscribe flows now include middleware discovery, `topic_regex` expansion, topic policy diagnostics, and resolved topic reporting.
+- **Upload Policies**: `axon-transfer` can create filtered MCAP upload artifacts, write filtered sidecars, skip empty filters, schedule by priority, and apply process-wide or per-rule bandwidth limits.
+- **Writer Observability**: Recorder status and Panel statistics include writer health, queue pressure, drop rate, writer stall, partial failure, and BufferPool metrics.
+- **Throughput Profiles**: A manual writer benchmark covers image, pointcloud, IMU, and TF profiles; defaults are tuned to `256` messages, `8 MiB`, `10 ms`, and an `8192` central writer queue.
+- **Deployment Gate**: Keep `ws_client` tokens empty and local HTTP security opt-in until Keystone token lifecycle/templates, Panel/agent/proxy paths, and a real robot profile rollout are verified.
 
 ## Dependencies
 
@@ -58,7 +59,7 @@ Server/Fleet Manager → Recording Services → State Machine → MCAP
 - GCC 7+ or Clang 6+ (C++17 support)
 - Boost 1.71+ (`libboost-all-dev`)
 - yaml-cpp (`libyaml-cpp-dev`)
-- OpenSSL (`libssl-dev`) - for HTTPS callbacks and RPC server
+- OpenSSL (`libssl-dev`) - for HTTPS callbacks and TLS-enabled storage clients; local recorder RPC remains HTTP in v0.5.0 and is secured with loopback binding plus token authentication
 - zstd (`libzstd-dev`) - optional, for MCAP compression
 - lz4 (`liblz4-dev`) - optional, for MCAP compression
 - cppcheck - optional, for static code analysis
@@ -474,7 +475,7 @@ The system uses ROS message introspection to handle all message types dynamicall
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** - Detailed system architecture
 - **[ROADMAP.md](ROADMAP.md)** - Project development roadmap ([中文版](ROADMAP_ZH.md))
-- **[docs/release-notes/v0.4.0.md](docs/release-notes/v0.4.0.md)** - v0.4.0 release notes and migration checklist
+- **[docs/release-notes/v0.5.0.md](docs/release-notes/v0.5.0.md)** - v0.5.0 release notes and migration checklist
 - **[docs/designs/rpc-api-design.md](docs/designs/rpc-api-design.md)** - HTTP RPC API specification
 - **[apps/axon_transfer/README.md](apps/axon_transfer/README.md)** - Transfer daemon configuration and MCAP-only upload notes
 - **[apps/axon_config/README.md](apps/axon_config/README.md)** - Robot config registration, refresh, cache, and injection workflow
