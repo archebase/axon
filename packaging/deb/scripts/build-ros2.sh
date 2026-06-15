@@ -9,6 +9,12 @@ set -e
 # =============================================================================
 # Builds Debian packages for ROS2 middleware plugin.
 # Requires a sourced ROS2 environment.
+#
+# Environment:
+#   ROS_DISTRO - ROS2 distro (humble|jazzy|rolling). Default: humble
+#   OUTPUT_SUFFIX - Optional suffix for output directory
+#   AXON_PACKAGE_BUILD_BASE - Optional base directory for build artifacts
+#   AXON_PACKAGE_OUTPUT_BASE - Optional base directory for .deb output
 # =============================================================================
 
 # Detect if running in Docker
@@ -21,6 +27,20 @@ else
 fi
 
 PACKAGE_DIR="${PROJECT_ROOT}/packaging/deb"
+
+# Detect ROS_DISTRO from environment
+ROS_DISTRO="${ROS_DISTRO:-}"
+if [ -z "$ROS_DISTRO" ]; then
+    if [ -n "$AMENT_PREFIX_PATH" ]; then
+        ROS_DISTRO=$(echo "$AMENT_PREFIX_PATH" | grep -oP '/opt/ros/\K[^:]+' | head -1)
+    fi
+fi
+
+if [ -z "$ROS_DISTRO" ]; then
+    # Default to humble if not set
+    ROS_DISTRO="humble"
+fi
+
 # Map ROS distro to Ubuntu distro
 case "$ROS_DISTRO" in
     humble)
@@ -36,8 +56,12 @@ case "$ROS_DISTRO" in
         UBUNTU_DISTRO="jammy"
         ;;
 esac
-OUTPUT_DIR="${PACKAGE_DIR}/output/${UBUNTU_DISTRO}"
-BUILD_DIR="${PACKAGE_DIR}/build/${UBUNTU_DISTRO}"
+OUTPUT_SUFFIX="${OUTPUT_SUFFIX:-}"
+OUTPUT_VARIANT="${UBUNTU_DISTRO}${OUTPUT_SUFFIX:+-${OUTPUT_SUFFIX}}"
+BUILD_BASE="${AXON_PACKAGE_BUILD_BASE:-${PACKAGE_DIR}/build}"
+OUTPUT_BASE="${AXON_PACKAGE_OUTPUT_BASE:-${PACKAGE_DIR}/output}"
+OUTPUT_DIR="${OUTPUT_BASE}/${OUTPUT_VARIANT}"
+BUILD_DIR="${BUILD_BASE}/${OUTPUT_VARIANT}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -57,19 +81,6 @@ log_error() {
     echo -e "${RED}[ERROR]${NC} $1"
 }
 
-# Detect ROS_DISTRO from environment
-ROS_DISTRO="${ROS_DISTRO:-}"
-if [ -z "$ROS_DISTRO" ]; then
-    if [ -n "$AMENT_PREFIX_PATH" ]; then
-        ROS_DISTRO=$(echo "$AMENT_PREFIX_PATH" | grep -oP '/opt/ros/\K[^:]+' | head -1)
-    fi
-fi
-
-if [ -z "$ROS_DISTRO" ]; then
-    # Default to humble if not set
-    ROS_DISTRO="humble"
-fi
-
 log_info "Building for ROS2 distro: ${ROS_DISTRO}"
 
 # Validate ROS2 installation
@@ -86,8 +97,9 @@ fi
 mkdir -p "${OUTPUT_DIR}"
 mkdir -p "${BUILD_DIR}"
 
-# Clean build directory for ROS2
-rm -rf "${BUILD_DIR:?}"/ros2*
+# Clean only the ROS2 package artifacts for this output variant.
+rm -f "${OUTPUT_DIR}"/axon-plugin-ros2-"${ROS_DISTRO}"_*.deb 2>/dev/null || true
+rm -rf "${BUILD_DIR:?}"/axon-plugin-ros2-"${ROS_DISTRO}"
 mkdir -p "${BUILD_DIR}"
 
 # Get version from project
@@ -95,7 +107,7 @@ if [ -f "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" ]; then
     VERSION="$(grep 'project.*VERSION' "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" | sed 's/.*VERSION \([0-9.]*\).*/\1/')"
 fi
 if [ -z "$VERSION" ]; then
-    VERSION="0.4.0"
+    VERSION="0.5.0"
 fi
 DEBIAN_VERSION="${VERSION}-1"
 
@@ -151,6 +163,10 @@ build_plugin() {
 
     # Update rules with ROS_DISTRO
     sed -i "s/ROS_DISTRO ?= humble/ROS_DISTRO ?= ${ROS_DISTRO}/" "${build_area}/debian/rules" || true
+
+    if [ -f "${build_area}/debian/control" ]; then
+        sed -i "s/axon-recorder/axon-recorder-${UBUNTU_DISTRO}/g" "${build_area}/debian/control"
+    fi
 
     # Update version in changelog
     if [ -f "${build_area}/debian/changelog" ]; then

@@ -153,25 +153,14 @@ SCRIPT_DIR_SAVE="$(pwd)"
 # Check if middlewares directory exists
 if [ -d "${PROJECT_ROOT}/middlewares/udp" ]; then
     log_info "Building UDP plugin..."
-    if "${SCRIPT_DIR}/build-plugin.sh" "axon-plugin-udp" "${PROJECT_ROOT}/middlewares/udp"; then
+    if "${SCRIPT_DIR}/build-udp.sh"; then
         log_info "UDP plugin built successfully"
     else
         log_warn "Failed to build UDP plugin (continuing)"
     fi
 fi
 
-if [ -d "${PROJECT_ROOT}/middlewares/zenoh" ]; then
-    log_info "Building Zenoh plugin..."
-    if pkg-config --exists libzenohc 2>/dev/null; then
-        if "${SCRIPT_DIR}/build-plugin.sh" "axon-plugin-zenoh" "${PROJECT_ROOT}/middlewares/zenoh"; then
-            log_info "Zenoh plugin built successfully"
-        else
-            log_warn "Failed to build Zenoh plugin (continuing)"
-        fi
-    else
-        log_info "libzenohc not found, skipping Zenoh plugin"
-    fi
-fi
+log_info "Zenoh Debian plugin package is not part of the 0.5.0 package matrix; skipping"
 
 cd "$SCRIPT_DIR_SAVE"
 
@@ -183,7 +172,12 @@ log_section "Build Complete"
 
 if [ -d "$OUTPUT_DIR" ]; then
     log_info "Packages created:"
-    ls -lh "${OUTPUT_DIR}"/*.deb 2>/dev/null || log_warn "No packages found"
+    found="$(find "${OUTPUT_DIR}" -name "*.deb" -type f 2>/dev/null | wc -l)"
+    if [ "$found" -gt 0 ]; then
+        find "${OUTPUT_DIR}" -name "*.deb" -type f -exec ls -lh {} \;
+    else
+        log_warn "No packages found"
+    fi
 fi
 
 log_info "==================================================================="

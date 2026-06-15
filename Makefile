@@ -1073,21 +1073,53 @@ PACKAGE_DIR := packaging/deb
 .PHONY: package-core
 package-core:
 	@printf "%s\n" "$(YELLOW)Building core packages in Docker (parallel)...$(NC)"
-	@$(PACKAGE_DIR)/scripts/build-in-docker.sh standalone-focal > /dev/null 2>&1 &
-	@$(PACKAGE_DIR)/scripts/build-in-docker.sh standalone-jammy > /dev/null 2>&1 &
-	@$(PACKAGE_DIR)/scripts/build-in-docker.sh standalone-noble > /dev/null 2>&1 &
-	@wait || true
+	@set -e; \
+		log_dir="$(PACKAGE_DIR)/logs/package-core-$$(date +%Y%m%d-%H%M%S)"; \
+		mkdir -p "$$log_dir"; \
+		status=0; \
+		pids=""; \
+		for target in standalone-focal standalone-jammy standalone-noble; do \
+			log_file="$$log_dir/$$target.log"; \
+			$(PACKAGE_DIR)/scripts/build-in-docker.sh "$$target" >"$$log_file" 2>&1 & \
+			pids="$$pids $$!"; \
+			printf "%s\n" "  started $$target -> $$log_file"; \
+		done; \
+		for pid in $$pids; do \
+			if ! wait "$$pid"; then status=1; fi; \
+		done; \
+		if [ "$$status" -ne 0 ]; then \
+			printf "%s\n" "$(RED)✗ Core package build failed; inspect $$log_dir$(NC)"; \
+			exit "$$status"; \
+		fi
 	@printf "%s\n" "$(GREEN)✓ Core packages built$(NC)"
 
 # package-plugins: Build all plugin packages in Docker (ROS1 + ROS2 + UDP)
 .PHONY: package-plugins
 package-plugins:
 	@printf "%s\n" "$(YELLOW)Building plugin packages in Docker (parallel)...$(NC)"
-	@$(PACKAGE_DIR)/scripts/build-in-docker.sh ros1 > /dev/null 2>&1 &
-	@$(PACKAGE_DIR)/scripts/build-in-docker.sh --distro humble > /dev/null 2>&1 &
-	@$(PACKAGE_DIR)/scripts/build-in-docker.sh --distro jazzy > /dev/null 2>&1 &
-	@$(PACKAGE_DIR)/scripts/build-in-docker.sh udp > /dev/null 2>&1 &
-	@wait || true
+	@set -e; \
+		log_dir="$(PACKAGE_DIR)/logs/package-plugins-$$(date +%Y%m%d-%H%M%S)"; \
+		mkdir -p "$$log_dir"; \
+		status=0; \
+		pids=""; \
+		targets="ros1 --distro-humble --distro-jazzy udp-focal udp-jammy udp-noble"; \
+		for target in $$targets; do \
+			log_file="$$log_dir/$${target#--}.log"; \
+			case "$$target" in \
+				--distro-humble) $(PACKAGE_DIR)/scripts/build-in-docker.sh --distro humble >"$$log_file" 2>&1 & ;; \
+				--distro-jazzy) $(PACKAGE_DIR)/scripts/build-in-docker.sh --distro jazzy >"$$log_file" 2>&1 & ;; \
+				*) $(PACKAGE_DIR)/scripts/build-in-docker.sh "$$target" >"$$log_file" 2>&1 & ;; \
+			esac; \
+			pids="$$pids $$!"; \
+			printf "%s\n" "  started $$target -> $$log_file"; \
+		done; \
+		for pid in $$pids; do \
+			if ! wait "$$pid"; then status=1; fi; \
+		done; \
+		if [ "$$status" -ne 0 ]; then \
+			printf "%s\n" "$(RED)✗ Plugin package build failed; inspect $$log_dir$(NC)"; \
+			exit "$$status"; \
+		fi
 	@printf "%s\n" "$(GREEN)✓ Plugin packages built$(NC)"
 
 # package-all: Build all packages in Docker (core + plugins for all distros)

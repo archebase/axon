@@ -9,6 +9,12 @@ set -e
 # =============================================================================
 # Builds Debian packages for UDP JSON middleware plugin.
 # This plugin does not require ROS.
+#
+# Environment:
+#   DISTRO - Ubuntu codename (focal|jammy|noble). Default: jammy
+#   OUTPUT_SUFFIX - Optional suffix for output directory
+#   AXON_PACKAGE_BUILD_BASE - Optional base directory for build artifacts
+#   AXON_PACKAGE_OUTPUT_BASE - Optional base directory for .deb output
 # =============================================================================
 
 # Detect if running in Docker
@@ -22,8 +28,12 @@ fi
 
 PACKAGE_DIR="${PROJECT_ROOT}/packaging/deb"
 DISTRO="${DISTRO:-jammy}"
-OUTPUT_DIR="${PACKAGE_DIR}/output/${DISTRO}"
-BUILD_DIR="${PACKAGE_DIR}/build/${DISTRO}"
+OUTPUT_SUFFIX="${OUTPUT_SUFFIX:-}"
+OUTPUT_VARIANT="${DISTRO}${OUTPUT_SUFFIX:+-${OUTPUT_SUFFIX}}"
+BUILD_BASE="${AXON_PACKAGE_BUILD_BASE:-${PACKAGE_DIR}/build}"
+OUTPUT_BASE="${AXON_PACKAGE_OUTPUT_BASE:-${PACKAGE_DIR}/output}"
+OUTPUT_DIR="${OUTPUT_BASE}/${OUTPUT_VARIANT}"
+BUILD_DIR="${BUILD_BASE}/${OUTPUT_VARIANT}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -47,8 +57,9 @@ log_error() {
 mkdir -p "${OUTPUT_DIR}"
 mkdir -p "${BUILD_DIR}"
 
-# Clean build directory for UDP
-rm -rf "${BUILD_DIR:?}"/udp*
+# Clean only the UDP package artifacts for this output variant.
+rm -f "${OUTPUT_DIR}"/axon-plugin-udp-*_*.deb 2>/dev/null || true
+rm -rf "${BUILD_DIR:?}"/axon-plugin-udp-*
 mkdir -p "${BUILD_DIR}"
 
 # Get version from project
@@ -56,7 +67,7 @@ if [ -f "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" ]; then
     VERSION="$(grep 'project.*VERSION' "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" | sed 's/.*VERSION \([0-9.]*\).*/\1/')"
 fi
 if [ -z "$VERSION" ]; then
-    VERSION="0.4.0"
+    VERSION="0.5.0"
 fi
 DEBIAN_VERSION="${VERSION}-1"
 
@@ -116,6 +127,7 @@ build_plugin() {
     if [ -f "${build_area}/debian/control" ]; then
         sed -i "s/^Source: ${pkg_name}$/Source: ${suffixed_pkg_name}/" "${build_area}/debian/control"
         sed -i "s/^Package: ${pkg_name}$/Package: ${suffixed_pkg_name}/" "${build_area}/debian/control"
+        sed -i "s/axon-recorder/axon-recorder-${DISTRO}/g" "${build_area}/debian/control"
     fi
 
     # Modify changelog to add distro suffix and update version

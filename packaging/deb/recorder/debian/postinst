@@ -3,6 +3,30 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 set -e
 
+harden_default_recorder_config() {
+    config_path="$1"
+    tmp_path="${config_path}.tmp.$$"
+
+    awk '
+        /^[^[:space:]#][^:]*:/ {
+            section = $1
+            sub(/:.*/, "", section)
+        }
+        section == "http_server" && /^[[:space:]]*host:[[:space:]]/ {
+            sub(/host:[[:space:]]*"[^"]*"/, "host: \"127.0.0.1\"")
+        }
+        section == "http_server" && /^[[:space:]]*auth_token_file:[[:space:]]/ {
+            sub(/auth_token_file:[[:space:]]*.*$/, "auth_token_file: /var/lib/axon/secrets/recorder_http.token")
+        }
+        section == "security" && /^[[:space:]]*strict_local_http:[[:space:]]/ {
+            sub(/strict_local_http:[[:space:]]*.*/, "strict_local_http: true")
+        }
+        { print }
+    ' "$config_path" > "$tmp_path"
+
+    mv "$tmp_path" "$config_path"
+}
+
 # Create axon user and group if they don't exist
 if ! getent passwd axon > /dev/null 2>&1; then
     adduser --system --no-create-home --quiet --group axon || true
@@ -28,11 +52,21 @@ if [ ! -d /var/log/axon ]; then
     chmod 755 /var/log/axon
 fi
 
-# Create state directory
-if [ ! -d /var/lib/axon ]; then
-    mkdir -p /var/lib/axon
-    chown axon:axon /var/lib/axon
-    chmod 755 /var/lib/axon
+# Create state and secret directories. Token files are created by recorder or
+# register workflows, but package install owns the parent directory contract.
+mkdir -p /var/lib/axon /var/lib/axon/secrets
+chown axon:axon /var/lib/axon /var/lib/axon/secrets
+chmod 755 /var/lib/axon
+chmod 750 /var/lib/axon/secrets
+
+if [ -f /var/lib/axon/secrets/recorder_http.token ]; then
+    chown axon:axon /var/lib/axon/secrets/recorder_http.token
+    chmod 640 /var/lib/axon/secrets/recorder_http.token
+fi
+
+if [ -f /var/lib/axon/secrets/ws_client.token ]; then
+    chown axon:axon /var/lib/axon/secrets/ws_client.token
+    chmod 600 /var/lib/axon/secrets/ws_client.token
 fi
 
 # Create plugin symlink directory used by axon-recorder@<plugin>.service
@@ -49,6 +83,7 @@ fi
 # ROS2 is the most common default
 if [ ! -f /etc/axon/recorder.yaml ] && [ -f /opt/axon/share/config/default_config_ros2.yaml ]; then
     cp /opt/axon/share/config/default_config_ros2.yaml /etc/axon/recorder.yaml
+    harden_default_recorder_config /etc/axon/recorder.yaml
     chmod 644 /etc/axon/recorder.yaml
 fi
 

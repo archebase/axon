@@ -9,6 +9,9 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=AXON_RECORDER_HOST=127.0.0.1
+Environment=AXON_RECORDER_PORT=8080
+Environment=AXON_RECORDER_AUTH_TOKEN_FILE=/var/lib/axon/secrets/recorder_http.token
 ExecStart=/opt/axon/bin/axon-panel
 Restart=on-failure
 User=axon
