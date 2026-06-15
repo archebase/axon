@@ -6,11 +6,14 @@
 
 #include <openssl/evp.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -39,6 +42,54 @@ namespace axon {
 namespace uploader {
 
 namespace {
+
+uint64_t bandwidthLimitBytesPerSec(double bandwidth_limit_mbps) {
+  if (!std::isfinite(bandwidth_limit_mbps) || bandwidth_limit_mbps <= 0.0) {
+    return 0;
+  }
+
+  constexpr double BYTES_PER_NETWORK_MEGABIT = 1000.0 * 1000.0 / 8.0;
+  const double bytes_per_sec = bandwidth_limit_mbps * BYTES_PER_NETWORK_MEGABIT;
+  if (bytes_per_sec >= static_cast<double>(std::numeric_limits<uint64_t>::max())) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+
+  const auto rounded = static_cast<uint64_t>(bytes_per_sec + 0.5);
+  return rounded == 0 ? 1 : rounded;
+}
+
+double sanitizeBandwidthLimitMbps(double bandwidth_limit_mbps) {
+  return (!std::isfinite(bandwidth_limit_mbps) || bandwidth_limit_mbps <= 0.0)
+           ? 0.0
+           : bandwidth_limit_mbps;
+}
+
+}  // namespace
+
+double effectiveUploadBandwidthLimitMbps(double process_limit_mbps, double upload_limit_mbps) {
+  const double process_limit = sanitizeBandwidthLimitMbps(process_limit_mbps);
+  const double upload_limit = sanitizeBandwidthLimitMbps(upload_limit_mbps);
+
+  if (process_limit <= 0.0) {
+    return upload_limit;
+  }
+  return process_limit;
+}
+
+namespace {
+
+UploaderConfig normalizeUploaderConfig(UploaderConfig config) {
+  config.bandwidth_limit_mbps = sanitizeBandwidthLimitMbps(config.bandwidth_limit_mbps);
+  config.s3.bandwidth_limit_mbps = sanitizeBandwidthLimitMbps(config.s3.bandwidth_limit_mbps);
+
+  if (config.bandwidth_limit_mbps <= 0.0) {
+    config.bandwidth_limit_mbps = config.s3.bandwidth_limit_mbps;
+  }
+  if (config.s3.bandwidth_limit_mbps <= 0.0) {
+    config.s3.bandwidth_limit_mbps = config.bandwidth_limit_mbps;
+  }
+  return config;
+}
 
 std::string formatSystemTimestamp(std::chrono::system_clock::time_point time_point) {
   auto time = std::chrono::system_clock::to_time_t(time_point);
@@ -207,17 +258,19 @@ FileUploadResult uploadSingleFileImpl(
 }
 
 EdgeUploader::EdgeUploader(const UploaderConfig& config)
-    : config_(config)
+    : config_(normalizeUploaderConfig(config))
     ,
     // LCOV_EXCL_BR_START - Smart pointer operations generate exception-safety branches
     // that are standard library implementation details
     queue_(std::make_unique<UploadQueue>())
-    , s3_client_(std::make_unique<S3Client>(config.s3))
-    , state_manager_(std::make_unique<UploadStateManager>(config.state_db_path))
-    , retry_handler_(std::make_unique<RetryHandler>(config.retry))
+    , s3_client_(std::make_unique<S3Client>(config_.s3))
+    , state_manager_(std::make_unique<UploadStateManager>(config_.state_db_path))
+    , retry_handler_(std::make_unique<RetryHandler>(config_.retry))
     ,
     // LCOV_EXCL_BR_STOP
-    last_successful_upload_(std::chrono::system_clock::now()) {}
+    last_successful_upload_(std::chrono::system_clock::now()) {
+  stats_.bandwidth_limit_bytes_per_sec = bandwidthLimitBytesPerSec(config_.bandwidth_limit_mbps);
+}
 
 EdgeUploader::~EdgeUploader() {
   stop();
@@ -240,6 +293,8 @@ void EdgeUploader::start() {
     item.device_id = record.device_id;              // LCOV_EXCL_BR_LINE
     item.checksum_sha256 = record.checksum_sha256;  // LCOV_EXCL_BR_LINE
     item.file_size_bytes = record.file_size_bytes;
+    item.priority = record.priority;
+    item.bandwidth_limit_mbps = sanitizeBandwidthLimitMbps(record.bandwidth_limit_mbps);
     item.retry_count = record.retry_count;
     item.created_at = std::chrono::steady_clock::now();
 
@@ -315,7 +370,8 @@ bool EdgeUploader::isRunning() const {
 
 bool EdgeUploader::enqueue(
   const std::string& mcap_path, const std::string& json_path, const std::string& task_id,
-  const std::string& factory_id, const std::string& device_id, const std::string& checksum_sha256
+  const std::string& factory_id, const std::string& device_id, const std::string& checksum_sha256,
+  int priority, double bandwidth_limit_mbps
 ) {
   // Validate required parameters to prevent malformed S3 keys
   if (mcap_path.empty()) {
@@ -364,6 +420,8 @@ bool EdgeUploader::enqueue(
   UploadItem item(
     mcap_path, json_path, task_id, factory_id, device_id, checksum_to_store, file_size
   );  // LCOV_EXCL_BR_LINE
+  item.priority = priority;
+  item.bandwidth_limit_mbps = sanitizeBandwidthLimitMbps(bandwidth_limit_mbps);
 
   // Construct S3 key prefix
   item.s3_key_prefix =
@@ -381,6 +439,8 @@ bool EdgeUploader::enqueue(
   record.file_size_bytes = file_size;
   record.checksum_sha256 = checksum_to_store;
   record.status = UploadStatus::PENDING;
+  record.priority = priority;
+  record.bandwidth_limit_mbps = item.bandwidth_limit_mbps;
   // LCOV_EXCL_BR_STOP
 
   // Persist to state DB - if this fails (disk full, DB corruption),
@@ -487,10 +547,14 @@ void EdgeUploader::processItem(const UploadItem& item) {
       // mcap_result already set to ok()
     } else {
       AXON_LOG_WARN("MCAP in S3 has wrong checksum, re-uploading: " << mcap_s3_key);
-      mcap_result = uploadSingleFile(item.mcap_path, mcap_s3_key, item.checksum_sha256);
+      mcap_result = uploadSingleFile(
+        item.mcap_path, mcap_s3_key, item.checksum_sha256, item.bandwidth_limit_mbps
+      );
     }
   } else {
-    mcap_result = uploadSingleFile(item.mcap_path, mcap_s3_key, item.checksum_sha256);
+    mcap_result = uploadSingleFile(
+      item.mcap_path, mcap_s3_key, item.checksum_sha256, item.bandwidth_limit_mbps
+    );
   }
 
   if (!mcap_result.success) {
@@ -505,7 +569,8 @@ void EdgeUploader::processItem(const UploadItem& item) {
   }
 
   // Step 2: Upload JSON sidecar (legacy mode signals completion)
-  FileUploadResult json_result = uploadSingleFile(item.json_path, json_s3_key, "");
+  FileUploadResult json_result =
+    uploadSingleFile(item.json_path, json_s3_key, "", item.bandwidth_limit_mbps);
 
   if (!json_result.success) {
     // JSON upload failed after MCAP succeeded
@@ -522,9 +587,13 @@ void EdgeUploader::processItem(const UploadItem& item) {
 }
 
 FileUploadResult EdgeUploader::uploadSingleFile(
-  const std::string& local_path, const std::string& s3_key, const std::string& checksum
+  const std::string& local_path, const std::string& s3_key, const std::string& checksum,
+  double bandwidth_limit_mbps
 ) {
   static FileSystemImpl default_filesystem;  // LCOV_EXCL_BR_LINE
+  const auto effective_limit =
+    effectiveUploadBandwidthLimitMbps(config_.bandwidth_limit_mbps, bandwidth_limit_mbps);
+  S3Client& s3_client = s3ClientForBandwidthLimit(effective_limit);
   auto last_update = std::chrono::steady_clock::now();
   uint64_t last_bytes = 0;
   auto progress_cb = [this, last_update, last_bytes](uint64_t transferred, uint64_t total) mutable {
@@ -544,8 +613,28 @@ FileUploadResult EdgeUploader::uploadSingleFile(
   };
 
   return uploadSingleFileImpl(
-    local_path, s3_key, checksum, default_filesystem, s3_client_.get(), std::move(progress_cb)
+    local_path, s3_key, checksum, default_filesystem, &s3_client, std::move(progress_cb)
   );
+}
+
+S3Client& EdgeUploader::s3ClientForBandwidthLimit(double bandwidth_limit_mbps) {
+  const auto limit_bytes = bandwidthLimitBytesPerSec(bandwidth_limit_mbps);
+  const auto process_limit_bytes = bandwidthLimitBytesPerSec(config_.bandwidth_limit_mbps);
+  if (limit_bytes == 0 || limit_bytes == process_limit_bytes) {
+    return *s3_client_;
+  }
+
+  std::lock_guard<std::mutex> lock(s3_client_mutex_);
+  auto it = bandwidth_limited_s3_clients_.find(limit_bytes);
+  if (it != bandwidth_limited_s3_clients_.end()) {
+    return *it->second;
+  }
+
+  S3Config capped_config = config_.s3;
+  capped_config.bandwidth_limit_mbps = bandwidth_limit_mbps;
+  auto inserted =
+    bandwidth_limited_s3_clients_.emplace(limit_bytes, std::make_unique<S3Client>(capped_config));
+  return *inserted.first->second;
 }
 
 std::string EdgeUploader::constructS3Key(

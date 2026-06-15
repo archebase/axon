@@ -29,6 +29,7 @@ struct FileGroup {
   std::string task_id;
   uint64_t mcap_size_bytes;
   std::string checksum_sha256;
+  bool completion_ready{false};
 };
 
 class FileScanner {
@@ -39,6 +40,10 @@ public:
 
   std::optional<FileGroup> find(const std::string& task_id) const;
   std::vector<FileGroup> scan_all() const;
+  std::optional<FileGroup> find_candidate(
+    const std::string& task_id, bool allow_finished_source_records = false
+  ) const;
+  std::vector<FileGroup> scan_all_candidates(bool allow_finished_source_records = false) const;
 
 private:
   ScannerConfig config_;

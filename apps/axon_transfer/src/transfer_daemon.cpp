@@ -44,6 +44,7 @@ TransferDaemon::TransferDaemon(const TransferConfig& config)
   uploader_config.delete_after_upload = config_.uploader.delete_after_upload;
   uploader_config.failed_uploads_dir = config_.uploader.failed_uploads_dir;
   uploader_config.num_workers = config_.uploader.num_workers;
+  uploader_config.bandwidth_limit_mbps = config_.uploader.bandwidth_limit_mbps;
   uploader_config.s3.endpoint_url = config_.uploader.s3.endpoint_url;
   uploader_config.s3.bucket = config_.uploader.s3.bucket;
   uploader_config.s3.region = config_.uploader.s3.region;

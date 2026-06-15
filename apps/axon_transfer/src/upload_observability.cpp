@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,36 @@ bool contains_sensitive_marker(const std::string& value) {
          lower.find("authorization") != std::string::npos ||
          lower.find("access_key") != std::string::npos ||
          lower.find("access-key") != std::string::npos;
+}
+
+uint64_t bandwidth_limit_bytes_per_sec(double bandwidth_limit_mbps) {
+  if (!std::isfinite(bandwidth_limit_mbps) || bandwidth_limit_mbps <= 0.0) {
+    return 0;
+  }
+
+  constexpr double BYTES_PER_NETWORK_MEGABIT = 1000.0 * 1000.0 / 8.0;
+  const double bytes_per_sec = bandwidth_limit_mbps * BYTES_PER_NETWORK_MEGABIT;
+  if (bytes_per_sec >= static_cast<double>(std::numeric_limits<uint64_t>::max())) {
+    return std::numeric_limits<uint64_t>::max();
+  }
+
+  const auto rounded = static_cast<uint64_t>(bytes_per_sec + 0.5);
+  return rounded == 0 ? 1 : rounded;
+}
+
+double sanitize_bandwidth_limit_mbps(double bandwidth_limit_mbps) {
+  return (!std::isfinite(bandwidth_limit_mbps) || bandwidth_limit_mbps <= 0.0)
+           ? 0.0
+           : bandwidth_limit_mbps;
+}
+
+double effective_bandwidth_limit_mbps(double process_limit_mbps, double upload_limit_mbps) {
+  const double process_limit = sanitize_bandwidth_limit_mbps(process_limit_mbps);
+  const double upload_limit = sanitize_bandwidth_limit_mbps(upload_limit_mbps);
+  if (process_limit <= 0.0) {
+    return upload_limit;
+  }
+  return process_limit;
 }
 
 std::string sanitize_error(const std::string& error) {
@@ -99,6 +131,15 @@ std::string sanitize_endpoint_url(const std::string& endpoint_url) {
   return sanitized;
 }
 
+nlohmann::json parse_actual_topics_json(const std::string& value) {
+  if (value.empty()) {
+    return nlohmann::json::array();
+  }
+
+  auto parsed = nlohmann::json::parse(value, nullptr, false);
+  return parsed.is_array() ? parsed : nlohmann::json::array();
+}
+
 nlohmann::json upload_record_to_json(const axon::uploader::UploadRecord& record) {
   const bool mcap_only = record.json_path.empty();
   return {
@@ -124,7 +165,21 @@ nlohmann::json upload_record_to_json(const axon::uploader::UploadRecord& record)
      record.delete_next_retry_at.empty() ? nlohmann::json(nullptr)
                                          : nlohmann::json(record.delete_next_retry_at)},
     {"delete_last_error", sanitize_error(record.delete_last_error)},
-    {"delete_last_error_category", error_category(record.delete_last_error)}
+    {"delete_last_error_category", error_category(record.delete_last_error)},
+    {"artifact_type", record.artifact_type},
+    {"source_path", record.source_path.empty() ? record.file_path : record.source_path},
+    {"artifact_path", record.artifact_path.empty() ? record.file_path : record.artifact_path},
+    {"filter_hash",
+     record.filter_hash.empty() ? nlohmann::json(nullptr) : nlohmann::json(record.filter_hash)},
+    {"actual_topics", parse_actual_topics_json(record.actual_topics_json)},
+    {"skipped_reason",
+     record.skipped_reason.empty() ? nlohmann::json(nullptr)
+                                   : nlohmann::json(record.skipped_reason)},
+    {"priority", record.priority},
+    {"bandwidth_limit_mbps", record.bandwidth_limit_mbps},
+    {"bandwidth_limit_bytes_per_sec", bandwidth_limit_bytes_per_sec(record.bandwidth_limit_mbps)},
+    {"policy_dry_run", record.policy_dry_run},
+    {"generation_status", record.generation_status}
   };
 }
 
@@ -134,6 +189,22 @@ uint64_t sum_bytes(const std::vector<axon::uploader::UploadRecord>& records) {
     total += record.file_size_bytes;
   }
   return total;
+}
+
+uint64_t min_positive_effective_bandwidth_limit_bytes(
+  const std::vector<axon::uploader::UploadRecord>& records, double process_limit_mbps
+) {
+  uint64_t min_limit = 0;
+  for (const auto& record : records) {
+    const auto limit_bytes = bandwidth_limit_bytes_per_sec(
+      effective_bandwidth_limit_mbps(process_limit_mbps, record.bandwidth_limit_mbps)
+    );
+    if (limit_bytes == 0) {
+      continue;
+    }
+    min_limit = min_limit == 0 ? limit_bytes : std::min(min_limit, limit_bytes);
+  }
+  return min_limit;
 }
 
 void append_records(
@@ -156,6 +227,7 @@ nlohmann::json build_upload_observability_status(
   auto waiting_ack_records =
     state_manager.getByStatus(axon::uploader::UploadStatus::UPLOADED_WAIT_ACK);
   auto completed_records = state_manager.getByStatus(axon::uploader::UploadStatus::COMPLETED);
+  auto skipped_records = state_manager.getByStatus(axon::uploader::UploadStatus::SKIPPED);
   auto failed_records = state_manager.getByStatus(axon::uploader::UploadStatus::FAILED);
 
   nlohmann::json waiting_ack_task_ids = nlohmann::json::array();
@@ -171,6 +243,7 @@ nlohmann::json build_upload_observability_status(
   append_records(uploads, retry_wait_records);
   append_records(uploads, waiting_ack_records);
   append_records(uploads, completed_records);
+  append_records(uploads, skipped_records);
   append_records(uploads, failed_records);
 
   const uint64_t pending_bytes = sum_bytes(pending_records);
@@ -178,10 +251,40 @@ nlohmann::json build_upload_observability_status(
   const uint64_t retry_wait_bytes = sum_bytes(retry_wait_records);
   const uint64_t waiting_ack_bytes = sum_bytes(waiting_ack_records);
   const uint64_t completed_bytes = sum_bytes(completed_records);
+  const uint64_t skipped_bytes = sum_bytes(skipped_records);
   const uint64_t failed_bytes = sum_bytes(failed_records);
   const uint64_t tracked_bytes = pending_bytes + active_bytes + retry_wait_bytes +
-                                 waiting_ack_bytes + completed_bytes + failed_bytes;
+                                 waiting_ack_bytes + completed_bytes + skipped_bytes + failed_bytes;
   const uint64_t recovered_count = stats.files_recovered_from_state.load();
+  const uint64_t current_upload_bytes_per_sec = stats.current_upload_bytes_per_sec.load();
+  const uint64_t stats_bandwidth_limit_bytes_per_sec = stats.bandwidth_limit_bytes_per_sec.load();
+  const uint64_t configured_bandwidth_limit_bytes_per_sec =
+    bandwidth_limit_bytes_per_sec(config.uploader.bandwidth_limit_mbps);
+  const uint64_t configured_effective_bandwidth_limit_bytes_per_sec =
+    stats_bandwidth_limit_bytes_per_sec > 0 ? stats_bandwidth_limit_bytes_per_sec
+                                            : configured_bandwidth_limit_bytes_per_sec;
+  const uint64_t active_bandwidth_limit_bytes_per_sec =
+    min_positive_effective_bandwidth_limit_bytes(
+      active_records, config.uploader.bandwidth_limit_mbps
+    );
+  const uint64_t pending_bandwidth_limit_bytes_per_sec =
+    min_positive_effective_bandwidth_limit_bytes(
+      pending_records, config.uploader.bandwidth_limit_mbps
+    );
+  uint64_t effective_bandwidth_limit_bytes_per_sec =
+    active_bandwidth_limit_bytes_per_sec > 0 ? active_bandwidth_limit_bytes_per_sec
+                                             : configured_effective_bandwidth_limit_bytes_per_sec;
+  if (effective_bandwidth_limit_bytes_per_sec == 0) {
+    effective_bandwidth_limit_bytes_per_sec = pending_bandwidth_limit_bytes_per_sec;
+  }
+  const bool throttle_enabled = effective_bandwidth_limit_bytes_per_sec > 0;
+  const bool throttle_active = throttle_enabled && stats.files_uploading.load() > 0 &&
+                               (configured_effective_bandwidth_limit_bytes_per_sec > 0 ||
+                                active_bandwidth_limit_bytes_per_sec > 0);
+  const double effective_bandwidth_limit_mbps =
+    effective_bandwidth_limit_bytes_per_sec > 0
+      ? static_cast<double>(effective_bandwidth_limit_bytes_per_sec) * 8.0 / 1000.0 / 1000.0
+      : 0.0;
 
   return {
     {"pending_count", static_cast<int>(pending_records.size())},
@@ -191,6 +294,7 @@ nlohmann::json build_upload_observability_status(
     {"waiting_ack_count", static_cast<int>(waiting_ack_records.size())},
     {"waiting_ack_task_ids", waiting_ack_task_ids},
     {"completed_count", static_cast<int>(completed_records.size())},
+    {"skipped_count", static_cast<int>(skipped_records.size())},
     {"failed_count", static_cast<int>(failed_records.size())},
     {"status_counts",
      {{"pending", pending_records.size()},
@@ -198,16 +302,26 @@ nlohmann::json build_upload_observability_status(
       {"retry_wait", retry_wait_records.size()},
       {"uploaded_wait_ack", waiting_ack_records.size()},
       {"completed", completed_records.size()},
+      {"skipped", skipped_records.size()},
       {"failed", failed_records.size()}}},
     {"pending_bytes", state_manager.pendingBytes()},
     {"progress",
      {{"bytes_uploaded", stats.bytes_uploaded.load()},
-      {"current_bytes_per_sec", stats.current_upload_bytes_per_sec.load()},
+      {"current_bytes_per_sec", current_upload_bytes_per_sec},
+      {"throttle",
+       {{"enabled", throttle_enabled},
+        {"active", throttle_active},
+        {"limit_mbps", effective_bandwidth_limit_mbps},
+        {"limit_bytes_per_sec", effective_bandwidth_limit_bytes_per_sec},
+        {"active_upload_limit_bytes_per_sec", active_bandwidth_limit_bytes_per_sec},
+        {"pending_upload_limit_bytes_per_sec", pending_bandwidth_limit_bytes_per_sec},
+        {"current_bytes_per_sec", current_upload_bytes_per_sec}}},
       {"pending_bytes", pending_bytes},
       {"active_bytes", active_bytes},
       {"retry_wait_bytes", retry_wait_bytes},
       {"waiting_ack_bytes", waiting_ack_bytes},
       {"completed_bytes", completed_bytes},
+      {"skipped_bytes", skipped_bytes},
       {"failed_bytes", failed_bytes},
       {"tracked_bytes", tracked_bytes}}},
     {"destination",
@@ -221,7 +335,7 @@ nlohmann::json build_upload_observability_status(
       {"incomplete_count",
        pending_records.size() + active_records.size() + retry_wait_records.size()}}},
     {"uploads", uploads},
-    {"bytes_per_sec", stats.current_upload_bytes_per_sec.load()}
+    {"bytes_per_sec", current_upload_bytes_per_sec}
   };
 }
 

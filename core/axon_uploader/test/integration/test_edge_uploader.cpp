@@ -27,21 +27,34 @@
  *   # 4. Set environment variables and run test
  *   export AWS_ACCESS_KEY_ID=minioadmin
  *   export AWS_SECRET_ACCESS_KEY=minioadmin
+ *   export MINIO_ENDPOINT=http://localhost:9000
+ *   export MINIO_BUCKET=axon-raw-data
  *   ./test_edge_uploader
  */
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <thread>
+#include <vector>
 
 #include "edge_uploader.hpp"
 
 namespace fs = std::filesystem;
 using namespace axon::uploader;
+
+namespace {
+
+std::string envOrDefault(const char* name, const std::string& fallback) {
+  const char* value = std::getenv(name);
+  return (value && value[0] != '\0') ? std::string(value) : fallback;
+}
+
+}  // namespace
 
 // Check if MinIO is available
 bool isMinIOAvailable() {
@@ -71,8 +84,8 @@ protected:
     db_path_ = test_dir_ + "/state.db";
 
     // Setup uploader config
-    config_.s3.endpoint_url = "http://localhost:9000";
-    config_.s3.bucket = "axon-raw-data";
+    config_.s3.endpoint_url = envOrDefault("MINIO_ENDPOINT", "http://localhost:9000");
+    config_.s3.bucket = envOrDefault("MINIO_BUCKET", "axon-raw-data");
     config_.s3.region = "us-east-1";
     config_.s3.use_ssl = false;
     config_.s3.verify_ssl = false;
@@ -237,6 +250,54 @@ TEST_F(EdgeUploaderIntegrationTest, EnqueueAndUpload) {
   const auto& stats = uploader.stats();
   EXPECT_EQ(stats.files_completed, 1);
   EXPECT_EQ(stats.files_failed, 0);
+
+  uploader.stop();
+}
+
+TEST_F(EdgeUploaderIntegrationTest, BandwidthLimitThrottlesFixedSizeUpload) {
+  config_.bandwidth_limit_mbps = 0.25;
+  config_.s3.bandwidth_limit_mbps = 0.25;
+  config_.s3.max_sdk_retries = 0;
+  config_.retry.max_retries = 0;
+
+  EdgeUploader uploader(config_);
+  EXPECT_EQ(uploader.stats().bandwidth_limit_bytes_per_sec.load(), 31250);
+  uploader.start();
+
+  const std::string task_id = "bandwidth_limit_fixed_size";
+  constexpr size_t kFileSizeBytes = 128 * 1024;
+  std::string mcap_path = createTestMcapFile(task_id, kFileSizeBytes);
+  ASSERT_FALSE(mcap_path.empty());
+  ASSERT_TRUE(fs::exists(mcap_path));
+
+  std::atomic<bool> upload_finished{false};
+  std::atomic<bool> upload_completed{false};
+  std::string upload_error;
+
+  uploader.setCallback([&](const std::string& id, bool success, const std::string& error) {
+    if (id == task_id) {
+      upload_finished = true;
+      upload_completed = success;
+      if (!success) {
+        upload_error = error;
+      }
+    }
+  });
+
+  const auto started_at = std::chrono::steady_clock::now();
+  ASSERT_TRUE(uploader.enqueue(mcap_path, "", task_id, "factory", "device", ""));
+
+  while (!upload_finished &&
+         std::chrono::steady_clock::now() - started_at < std::chrono::seconds(30)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - started_at;
+
+  EXPECT_TRUE(upload_completed) << "Upload failed or timed out: " << upload_error;
+  EXPECT_GE(elapsed, std::chrono::seconds(2))
+    << "128 KiB at 0.25 Mbps should be measurably throttled by the S3 write limiter";
+  EXPECT_EQ(uploader.stats().files_failed.load(), 0);
+  EXPECT_EQ(uploader.stats().files_completed.load(), 1);
 
   uploader.stop();
 }

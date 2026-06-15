@@ -9,6 +9,10 @@
 #include "transfer_config.hpp"
 #include "transfer_daemon.hpp"
 
+#ifndef AXON_TRANSFER_VERSION
+#define AXON_TRANSFER_VERSION "0.5.0"
+#endif
+
 namespace {
 
 std::vector<std::string> config_path_hints() {
@@ -26,6 +30,7 @@ void print_usage(const char* program) {
   std::cout << "Usage: " << program << " [options]\n";
   std::cout << "Options:\n";
   std::cout << "  -c, --config <path>   Path to config file\n";
+  std::cout << "  --version             Show version information\n";
   std::cout << "  -h, --help            Show this help message\n";
 }
 
@@ -61,6 +66,9 @@ int main(int argc, char** argv) {
       }
     } else if (arg == "-h" || arg == "--help") {
       print_usage(argv[0]);
+      return 0;
+    } else if (arg == "--version") {
+      std::cout << "axon-transfer version " << AXON_TRANSFER_VERSION << "\n";
       return 0;
     } else {
       std::cerr << "Error: Unknown argument: " << arg << "\n";

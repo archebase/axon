@@ -48,10 +48,13 @@ factory_id: "test_factory"
   EXPECT_EQ(config.uploader.state_db_path, "/tmp/axon/transfer/transfer_state.db");
   EXPECT_EQ(config.uploader.failed_uploads_dir, "/tmp/axon/transfer/failed_uploads/");
   EXPECT_EQ(config.uploader.num_workers, 2);
+  EXPECT_DOUBLE_EQ(config.uploader.bandwidth_limit_mbps, 0.0);
   EXPECT_EQ(config.uploader.cleanup_retry.max_retries, 5);
   EXPECT_EQ(config.uploader.cleanup_retry.initial_delay_ms.count(), 30000);
   EXPECT_EQ(config.uploader.cleanup_retry.backoff_multiplier, 2.0);
   EXPECT_EQ(config.uploader.cleanup_retry.max_delay_ms.count(), 600000);
+  EXPECT_EQ(config.uploader.policy.staging_cleanup_age_hours, 168);
+  EXPECT_EQ(config.uploader.policy.staging_cleanup_interval_ms, 3600000);
 }
 
 TEST_F(TransferConfigTest, LoadFullConfig) {
@@ -72,6 +75,7 @@ scanner:
   min_ready_age_ms: 2500
 uploader:
   num_workers: 4
+  bandwidth_limit_mbps: 12.5
   cleanup_retry:
     max_retries: 9
     initial_delay_ms: 5000
@@ -96,12 +100,77 @@ uploader:
   EXPECT_EQ(config.scanner.completion_marker_suffix, ".ready");
   EXPECT_EQ(config.scanner.min_ready_age_ms.count(), 2500);
   EXPECT_EQ(config.uploader.num_workers, 4);
+  EXPECT_DOUBLE_EQ(config.uploader.bandwidth_limit_mbps, 12.5);
   EXPECT_EQ(config.uploader.cleanup_retry.max_retries, 9);
   EXPECT_EQ(config.uploader.cleanup_retry.initial_delay_ms.count(), 5000);
   EXPECT_EQ(config.uploader.cleanup_retry.backoff_multiplier, 1.5);
   EXPECT_EQ(config.uploader.cleanup_retry.max_delay_ms.count(), 120000);
   EXPECT_EQ(config.uploader.s3.bucket, "test-bucket");
   EXPECT_EQ(config.uploader.s3.region, "us-west-2");
+}
+
+TEST_F(TransferConfigTest, LoadUploaderPolicyConfig) {
+  std::ofstream(config_file_.string()) << R"(
+device_id: "robot_01"
+factory_id: "factory_a"
+uploader:
+  s3:
+    bucket: "test-bucket"
+  policy:
+    enabled: true
+    dry_run: true
+    staging_dir: "/var/lib/axon/transfer/staging"
+    staging_cleanup_age_hours: 24
+    staging_cleanup_interval_ms: 60000
+    rules:
+      - name: "navigation-core"
+        priority: 10
+        topics:
+          include_exact:
+            - "/odom"
+            - "/tf"
+          include_regex:
+            - "^/nav/.*"
+          exclude_exact:
+            - "/debug/raw_pointcloud"
+          exclude_regex: []
+        message_types:
+          include_exact:
+            - "nav_msgs/Odometry"
+          include_regex: []
+          exclude_exact: []
+          exclude_regex:
+            - "^debug_msgs/.*"
+        trigger:
+          on_task_complete: true
+          min_file_size_mb: 128
+          interval_sec: 300
+        bandwidth_limit_mbps: 20
+)";
+
+  auto config = axon::transfer::load_config(config_file_.string());
+
+  ASSERT_TRUE(config.uploader.policy.enabled);
+  EXPECT_TRUE(config.uploader.policy.dry_run);
+  EXPECT_EQ(config.uploader.policy.staging_dir, "/var/lib/axon/transfer/staging");
+  EXPECT_EQ(config.uploader.policy.staging_cleanup_age_hours, 24);
+  EXPECT_EQ(config.uploader.policy.staging_cleanup_interval_ms, 60000);
+  ASSERT_EQ(config.uploader.policy.rules.size(), 1);
+  const auto& rule = config.uploader.policy.rules.at(0);
+  EXPECT_EQ(rule.name, "navigation-core");
+  EXPECT_EQ(rule.priority, 10);
+  ASSERT_EQ(rule.topics.include_exact.size(), 2);
+  EXPECT_EQ(rule.topics.include_exact.at(0), "/odom");
+  ASSERT_EQ(rule.topics.include_regex.size(), 1);
+  EXPECT_EQ(rule.topics.include_regex.at(0), "^/nav/.*");
+  ASSERT_EQ(rule.message_types.include_exact.size(), 1);
+  EXPECT_EQ(rule.message_types.include_exact.at(0), "nav_msgs/Odometry");
+  ASSERT_EQ(rule.message_types.exclude_regex.size(), 1);
+  EXPECT_EQ(rule.message_types.exclude_regex.at(0), "^debug_msgs/.*");
+  EXPECT_TRUE(rule.trigger.on_task_complete);
+  EXPECT_DOUBLE_EQ(rule.trigger.min_file_size_mb, 128.0);
+  EXPECT_EQ(rule.trigger.interval_sec, 300);
+  EXPECT_DOUBLE_EQ(rule.bandwidth_limit_mbps, 20.0);
 }
 
 TEST_F(TransferConfigTest, EnvironmentVariableOverride) {

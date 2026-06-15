@@ -8,6 +8,8 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <utility>
+#include <vector>
 
 namespace axon {
 namespace transfer {
@@ -37,6 +39,78 @@ bool get_env_bool(const char* name, bool default_val) {
     return default_val;
   }
   return std::string(val) == "true" || std::string(val) == "1" || std::string(val) == "yes";
+}
+
+std::vector<std::string> parse_string_sequence(const YAML::Node& node) {
+  std::vector<std::string> values;
+  if (!node || !node.IsSequence()) {
+    return values;
+  }
+  for (const auto& item : node) {
+    values.push_back(item.as<std::string>());
+  }
+  return values;
+}
+
+void parse_policy_filter_set(const YAML::Node& node, PolicyFilterSet& filters) {
+  if (!node || !node.IsMap()) {
+    return;
+  }
+  if (node["include_exact"]) {
+    filters.include_exact = parse_string_sequence(node["include_exact"]);
+  }
+  if (node["include_regex"]) {
+    filters.include_regex = parse_string_sequence(node["include_regex"]);
+  }
+  if (node["exclude_exact"]) {
+    filters.exclude_exact = parse_string_sequence(node["exclude_exact"]);
+  }
+  if (node["exclude_regex"]) {
+    filters.exclude_regex = parse_string_sequence(node["exclude_regex"]);
+  }
+}
+
+void parse_upload_policy(const YAML::Node& node, UploadPolicyConfig& policy) {
+  if (!node || !node.IsMap()) {
+    return;
+  }
+  policy.enabled = node["enabled"].as<bool>(policy.enabled);
+  policy.dry_run = node["dry_run"].as<bool>(policy.dry_run);
+  policy.staging_dir = node["staging_dir"].as<std::string>(policy.staging_dir);
+  policy.staging_cleanup_age_hours =
+    node["staging_cleanup_age_hours"].as<int>(policy.staging_cleanup_age_hours);
+  policy.staging_cleanup_interval_ms =
+    node["staging_cleanup_interval_ms"].as<int>(policy.staging_cleanup_interval_ms);
+
+  if (!node["rules"] || !node["rules"].IsSequence()) {
+    return;
+  }
+  policy.rules.clear();
+  for (const auto& rule_node : node["rules"]) {
+    if (!rule_node.IsMap()) {
+      continue;
+    }
+    PolicyRuleConfig rule;
+    rule.name = rule_node["name"].as<std::string>("");
+    rule.priority = rule_node["priority"].as<int>(rule.priority);
+    if (rule_node["topics"]) {
+      parse_policy_filter_set(rule_node["topics"], rule.topics);
+    }
+    if (rule_node["message_types"]) {
+      parse_policy_filter_set(rule_node["message_types"], rule.message_types);
+    }
+    if (rule_node["trigger"] && rule_node["trigger"].IsMap()) {
+      const auto trigger = rule_node["trigger"];
+      rule.trigger.on_task_complete =
+        trigger["on_task_complete"].as<bool>(rule.trigger.on_task_complete);
+      rule.trigger.min_file_size_mb =
+        trigger["min_file_size_mb"].as<double>(rule.trigger.min_file_size_mb);
+      rule.trigger.interval_sec = trigger["interval_sec"].as<int>(rule.trigger.interval_sec);
+    }
+    rule.bandwidth_limit_mbps =
+      rule_node["bandwidth_limit_mbps"].as<double>(rule.bandwidth_limit_mbps);
+    policy.rules.push_back(std::move(rule));
+  }
 }
 
 }  // namespace
@@ -102,6 +176,8 @@ TransferConfig load_config(const std::string& yaml_path) {
     config.uploader.failed_uploads_dir =
       yaml["uploader"]["failed_uploads_dir"].as<std::string>(config.uploader.failed_uploads_dir);
     config.uploader.num_workers = yaml["uploader"]["num_workers"].as<int>(2);
+    config.uploader.bandwidth_limit_mbps =
+      yaml["uploader"]["bandwidth_limit_mbps"].as<double>(config.uploader.bandwidth_limit_mbps);
 
     if (yaml["uploader"]["s3"]) {
       config.uploader.s3.endpoint_url =
@@ -142,6 +218,10 @@ TransferConfig load_config(const std::string& yaml_path) {
       const auto cleanup_max_delay_ms =
         yaml["uploader"]["cleanup_retry"]["max_delay_ms"].as<int>(600000);
       config.uploader.cleanup_retry.max_delay_ms = std::chrono::milliseconds(cleanup_max_delay_ms);
+    }
+
+    if (yaml["uploader"]["policy"]) {
+      parse_upload_policy(yaml["uploader"]["policy"], config.uploader.policy);
     }
   }
 

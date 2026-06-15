@@ -84,6 +84,20 @@ TEST_F(FileScannerTest, FindMissingJson) {
   EXPECT_FALSE(result.has_value());
 }
 
+TEST_F(FileScannerTest, FindCandidateAllowsIncompleteMcapWithoutSidecar) {
+  create_file(test_dir_ / "task_001.mcap");
+
+  auto state_manager = std::make_shared<axon::uploader::UploadStateManager>(db_path_.string());
+  axon::transfer::FileScanner scanner({test_dir_.string(), true}, state_manager);
+
+  auto result = scanner.find_candidate("task_001");
+
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->task_id, "task_001");
+  EXPECT_TRUE(result->json_path.empty());
+  EXPECT_FALSE(result->completion_ready);
+}
+
 TEST_F(FileScannerTest, FindRequiresJsonEvenWhenDoneMarkerExists) {
   create_file(test_dir_ / "task_001.mcap");
   mark_mcap_done("task_001");
@@ -231,4 +245,50 @@ TEST_F(FileScannerTest, FindSkipsUploadedWaitAck) {
   axon::transfer::FileScanner scanner({test_dir_.string(), true}, state_manager);
   auto result = scanner.find("task_001");
   EXPECT_FALSE(result.has_value());
+}
+
+TEST_F(FileScannerTest, FindSkipsWhenFilteredArtifactRecordReferencesSourcePath) {
+  create_file(test_dir_ / "task_001.mcap");
+  create_file(test_dir_ / "task_001.json");
+
+  auto state_manager = std::make_shared<axon::uploader::UploadStateManager>(db_path_.string());
+  axon::uploader::UploadRecord record;
+  record.file_path = (test_dir_ / "staging" / "task_001.filtered.mcap").string();
+  record.json_path = "";
+  record.s3_key = "factory/device/date/task_001.mcap";
+  record.task_id = "task_001";
+  record.source_path = (test_dir_ / "task_001.mcap").string();
+  record.artifact_path = record.file_path;
+  record.artifact_type = "filtered_mcap";
+  ASSERT_TRUE(state_manager->insert(record));
+
+  axon::transfer::FileScanner scanner({test_dir_.string(), true}, state_manager);
+  auto result = scanner.find("task_001");
+
+  EXPECT_FALSE(result.has_value());
+}
+
+TEST_F(FileScannerTest, FindCandidateCanAllowCompletedFilteredArtifactHistory) {
+  create_file(test_dir_ / "task_001.mcap");
+  create_file(test_dir_ / "task_001.json");
+
+  auto state_manager = std::make_shared<axon::uploader::UploadStateManager>(db_path_.string());
+  axon::uploader::UploadRecord record;
+  record.file_path = (test_dir_ / "staging" / "task_001.filtered.mcap").string();
+  record.json_path = "";
+  record.s3_key = "factory/device/date/task_001.mcap";
+  record.task_id = "task_001";
+  record.source_path = (test_dir_ / "task_001.mcap").string();
+  record.artifact_path = record.file_path;
+  record.artifact_type = "filtered_mcap";
+  ASSERT_TRUE(state_manager->insert(record));
+  ASSERT_TRUE(state_manager->markCompleted(record.file_path));
+
+  axon::transfer::FileScanner scanner({test_dir_.string(), true}, state_manager);
+  EXPECT_FALSE(scanner.find_candidate("task_001").has_value());
+
+  auto result = scanner.find_candidate("task_001", true);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->task_id, "task_001");
+  EXPECT_TRUE(result->completion_ready);
 }

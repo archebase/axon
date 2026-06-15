@@ -9,6 +9,7 @@
 #include <aws/core/client/DefaultRetryStrategy.h>
 #include <aws/core/utils/DateTime.h>
 #include <aws/core/utils/memory/stl/AWSStringStream.h>
+#include <aws/core/utils/ratelimiter/DefaultRateLimiter.h>
 #include <aws/core/utils/threading/Executor.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/S3Errors.h>
@@ -17,9 +18,11 @@
 #include <aws/transfer/TransferManager.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -44,6 +47,25 @@
 
 namespace axon {
 namespace uploader {
+
+namespace {
+
+int64_t bandwidthLimitBytesPerSec(double bandwidth_limit_mbps) {
+  if (!std::isfinite(bandwidth_limit_mbps) || bandwidth_limit_mbps <= 0.0) {
+    return 0;
+  }
+
+  constexpr double BYTES_PER_NETWORK_MEGABIT = 1000.0 * 1000.0 / 8.0;
+  const double bytes_per_sec = bandwidth_limit_mbps * BYTES_PER_NETWORK_MEGABIT;
+  if (bytes_per_sec >= static_cast<double>(std::numeric_limits<int64_t>::max())) {
+    return std::numeric_limits<int64_t>::max();
+  }
+
+  const auto rounded = static_cast<int64_t>(bytes_per_sec + 0.5);
+  return rounded <= 0 ? 1 : rounded;
+}
+
+}  // namespace
 
 // =============================================================================
 // AWS SDK Lifecycle Management
@@ -167,6 +189,15 @@ public:
     client_config.retryStrategy =
       std::make_shared<Aws::Client::DefaultRetryStrategy>(config.max_sdk_retries);
     // LCOV_EXCL_BR_STOP
+
+    const auto bandwidth_limit_bytes_per_sec =
+      bandwidthLimitBytesPerSec(config.bandwidth_limit_mbps);
+    if (bandwidth_limit_bytes_per_sec > 0) {
+      client_config.writeRateLimiter =
+        std::make_shared<Aws::Utils::RateLimits::DefaultRateLimiter<>>(
+          bandwidth_limit_bytes_per_sec
+        );
+    }
 
     // Create credentials
     Aws::Auth::AWSCredentials credentials(
