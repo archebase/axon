@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(axon_transfer VERSION 0.4.0 LANGUAGES CXX)
+project(axon_transfer VERSION 0.5.0 LANGUAGES CXX)
 
 # =============================================================================
 # Installation Configuration
@@ -58,8 +58,14 @@ if(NOT TARGET axon_uploader)
   return()
 endif()
 
+if(NOT TARGET axon_mcap)
+  message(STATUS "axon_transfer: skipping build because axon_mcap is not available")
+  return()
+endif()
+
 set(AXON_TRANSFER_CORE_SOURCES
     src/transfer_config.cpp
+    src/upload_policy.cpp
     src/ws_client.cpp
     src/file_scanner.cpp
     src/upload_observability.cpp
@@ -83,6 +89,7 @@ target_link_libraries(
     axon_transfer_core
     PUBLIC
         axon_uploader
+        axon_mcap
         axon_logging
         yaml-cpp
         OpenSSL::Crypto
@@ -106,6 +113,7 @@ target_compile_features(axon_transfer_core PUBLIC cxx_std_17)
 
 add_executable(axon_transfer src/main.cpp)
 target_link_libraries(axon_transfer PRIVATE axon_transfer_core)
+target_compile_definitions(axon_transfer PRIVATE AXON_TRANSFER_VERSION="${PROJECT_VERSION}")
 
 # Set output name to use hyphen (axon-transfer)
 set_target_properties(axon_transfer PROPERTIES OUTPUT_NAME "axon-transfer")

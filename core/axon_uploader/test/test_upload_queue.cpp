@@ -75,6 +75,64 @@ TEST_F(UploadQueueTest, EnqueueMultiple) {
   EXPECT_TRUE(queue_->empty());
 }
 
+TEST_F(UploadQueueTest, DequeuesHigherPriorityFirstAndKeepsFifoWithinPriority) {
+  UploadItem low;
+  low.task_id = "low";
+  low.priority = 1;
+
+  UploadItem high_first;
+  high_first.task_id = "high_first";
+  high_first.priority = 10;
+
+  UploadItem high_second;
+  high_second.task_id = "high_second";
+  high_second.priority = 10;
+
+  ASSERT_TRUE(queue_->enqueue(low));
+  ASSERT_TRUE(queue_->enqueue(high_first));
+  ASSERT_TRUE(queue_->enqueue(high_second));
+
+  auto first = queue_->dequeue_with_timeout(std::chrono::milliseconds(100));
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(first->task_id, "high_first");
+
+  auto second = queue_->dequeue_with_timeout(std::chrono::milliseconds(100));
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->task_id, "high_second");
+
+  auto third = queue_->dequeue_with_timeout(std::chrono::milliseconds(100));
+  ASSERT_TRUE(third.has_value());
+  EXPECT_EQ(third->task_id, "low");
+}
+
+TEST_F(UploadQueueTest, PromotesOldestLowerPriorityItemAfterFairnessWindow) {
+  UploadItem low;
+  low.task_id = "low";
+  low.priority = 0;
+  ASSERT_TRUE(queue_->enqueue(low));
+
+  for (uint32_t i = 0; i < UploadQueue::kFairnessDequeueWindow + 1; ++i) {
+    UploadItem high;
+    high.task_id = "high_" + std::to_string(i);
+    high.priority = 100;
+    ASSERT_TRUE(queue_->enqueue(high));
+  }
+
+  for (uint32_t i = 0; i < UploadQueue::kFairnessDequeueWindow; ++i) {
+    auto dequeued = queue_->dequeue_with_timeout(std::chrono::milliseconds(100));
+    ASSERT_TRUE(dequeued.has_value());
+    EXPECT_EQ(dequeued->task_id, "high_" + std::to_string(i));
+  }
+
+  auto promoted = queue_->dequeue_with_timeout(std::chrono::milliseconds(100));
+  ASSERT_TRUE(promoted.has_value());
+  EXPECT_EQ(promoted->task_id, "low");
+
+  auto remaining_high = queue_->dequeue_with_timeout(std::chrono::milliseconds(100));
+  ASSERT_TRUE(remaining_high.has_value());
+  EXPECT_EQ(remaining_high->task_id, "high_" + std::to_string(UploadQueue::kFairnessDequeueWindow));
+}
+
 TEST_F(UploadQueueTest, DequeueTimeout) {
   // Empty queue should timeout
   auto start = std::chrono::steady_clock::now();

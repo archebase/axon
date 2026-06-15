@@ -198,7 +198,8 @@ if(AXON_UPLOADER_BUILD_TESTS OR AXON_BUILD_TESTS)
 
     # Note: Integration test is not added to CTest by default
     # It requires MinIO to be running. Run manually:
-    #   MINIO_ENDPOINT=http://localhost:9000 ./test_edge_uploader
+    #   AWS_ACCESS_KEY_ID=minioadmin AWS_SECRET_ACCESS_KEY=minioadmin \
+    #   MINIO_ENDPOINT=http://localhost:9000 MINIO_BUCKET=axon-raw-data ./test_edge_uploader
 endif()
 
 # =============================================================================

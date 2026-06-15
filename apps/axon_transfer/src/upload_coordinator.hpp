@@ -43,7 +43,17 @@ public:
   void send_status();
 
 private:
-  bool enqueue(const FileGroup& group, int priority);
+  struct EnqueueResult {
+    bool accepted{false};
+    bool skipped{false};
+    bool deferred{false};
+    std::string record_path;
+    std::string reason;
+    std::vector<std::string> files;
+    uint64_t total_bytes{0};
+  };
+
+  EnqueueResult enqueue(const FileGroup& group, int priority);
   void on_upload_started(
     const std::string& task_id, const std::vector<std::string>& files, uint64_t total_bytes
   );
@@ -52,6 +62,8 @@ private:
   void run_cleanup_retry_pass();
   void schedule_next_cleanup_timer();
   std::chrono::milliseconds cleanup_delay_for_retry(int retry_count) const;
+  void run_staging_cleanup_pass();
+  void schedule_staging_cleanup_timer();
 
   const TransferConfig& config_;
   WsClient& ws_client_;
@@ -60,6 +72,7 @@ private:
   std::shared_ptr<axon::uploader::UploadStateManager> state_manager_;
   boost::asio::io_context& ioc_;
   boost::asio::steady_timer cleanup_retry_timer_;
+  boost::asio::steady_timer staging_cleanup_timer_;
 };
 
 }  // namespace transfer

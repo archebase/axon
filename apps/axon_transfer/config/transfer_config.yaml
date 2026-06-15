@@ -35,6 +35,8 @@ uploader:
   delete_after_upload: true
   failed_uploads_dir: "/tmp/axon/transfer/failed_uploads/"
   num_workers: 2
+  # Process-wide outbound upload bandwidth cap in network Mbps. 0 disables throttling.
+  bandwidth_limit_mbps: 0
 
   s3:
     endpoint_url: "https://s3.amazonaws.com"
@@ -51,6 +53,19 @@ uploader:
     initial_delay_ms: 1000
     max_delay_ms: 300000
     backoff_base: 2.0
+
+  # Optional filtered upload policy. Disabled preserves legacy MCAP+JSON and
+  # MCAP-only uploads. When enabled, rules describe derived upload artifacts;
+  # filtering/staging execution is handled by the transfer pipeline.
+  policy:
+    enabled: false
+    dry_run: false
+    staging_dir: "/var/lib/axon/transfer/staging"
+    # Delete unreferenced filtered artifacts older than this many hours.
+    # Set either cleanup value to 0 to disable periodic staging cleanup.
+    staging_cleanup_age_hours: 168
+    staging_cleanup_interval_ms: 3600000
+    rules: []
 
   cleanup_retry:
     max_retries: 5

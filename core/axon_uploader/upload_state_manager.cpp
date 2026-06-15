@@ -71,11 +71,58 @@ public:
                         schema_sql.find("delete_retry_count") == std::string::npos ||
                         schema_sql.find("next_retry_at") == std::string::npos ||
                         schema_sql.find("'active'") == std::string::npos ||
-                        schema_sql.find("'retry-wait'") == std::string::npos;
+                        schema_sql.find("'retry-wait'") == std::string::npos ||
+                        schema_sql.find("'skipped'") == std::string::npos ||
+                        schema_sql.find("artifact_type") == std::string::npos ||
+                        schema_sql.find("source_path") == std::string::npos ||
+                        schema_sql.find("artifact_path") == std::string::npos ||
+                        schema_sql.find("filter_hash") == std::string::npos ||
+                        schema_sql.find("actual_topics_json") == std::string::npos ||
+                        schema_sql.find("skipped_reason") == std::string::npos ||
+                        schema_sql.find("priority") == std::string::npos ||
+                        schema_sql.find("bandwidth_limit_mbps") == std::string::npos ||
+                        schema_sql.find("policy_dry_run") == std::string::npos ||
+                        schema_sql.find("generation_status") == std::string::npos;
     }
 
     sqlite3_finalize(stmt);
     return needs_migration;
+  }
+
+  bool schemaHasColumn(const std::string& column_name) {
+    sqlite3_stmt* stmt = nullptr;
+    int rc = sqlite3_prepare_v2(db, "PRAGMA table_info(upload_state)", -1, &stmt, nullptr);
+    if (rc != SQLITE_OK) {
+      return false;
+    }
+
+    bool found = false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const char* name = reinterpret_cast<const char*>(sqlite3_column_text(stmt, 1));
+      if (name != nullptr && column_name == name) {
+        found = true;
+        break;
+      }
+    }
+
+    sqlite3_finalize(stmt);
+    return found;
+  }
+
+  bool addBandwidthLimitColumnIfNeeded() {
+    if (schemaHasColumn("bandwidth_limit_mbps")) {
+      return false;
+    }
+    if (!schemaHasColumn("generation_status")) {
+      return false;
+    }
+
+    executeOrThrow(
+      db,
+      "ALTER TABLE upload_state ADD COLUMN bandwidth_limit_mbps REAL DEFAULT 0;",
+      "Failed to add upload bandwidth limit column"
+    );
+    return true;
   }
 
   void migrateSchema() {
@@ -93,7 +140,7 @@ public:
             device_id TEXT,
             file_size_bytes INTEGER,
             checksum_sha256 TEXT,
-            status TEXT NOT NULL CHECK(status IN ('pending', 'active', 'retry-wait', 'uploaded_wait_ack', 'completed', 'failed')),
+            status TEXT NOT NULL CHECK(status IN ('pending', 'active', 'retry-wait', 'uploaded_wait_ack', 'completed', 'skipped', 'failed')),
             retry_count INTEGER DEFAULT 0,
             last_error TEXT,
             next_retry_at TEXT,
@@ -102,7 +149,17 @@ public:
             completed_at TEXT,
             delete_retry_count INTEGER DEFAULT 0,
             delete_next_retry_at TEXT,
-            delete_last_error TEXT
+            delete_last_error TEXT,
+            artifact_type TEXT DEFAULT 'raw_mcap',
+            source_path TEXT,
+            artifact_path TEXT,
+            filter_hash TEXT,
+            actual_topics_json TEXT,
+            skipped_reason TEXT,
+            priority INTEGER DEFAULT 0,
+            policy_dry_run INTEGER DEFAULT 0,
+            generation_status TEXT DEFAULT 'not_applicable',
+            bandwidth_limit_mbps REAL DEFAULT 0
           );
         )",
         "Failed to create migrated upload_state table"
@@ -115,7 +172,9 @@ public:
             file_path, json_path, s3_key, task_id, factory_id, device_id,
             file_size_bytes, checksum_sha256, status, retry_count, last_error, next_retry_at,
             created_at, updated_at, completed_at,
-            delete_retry_count, delete_next_retry_at, delete_last_error
+            delete_retry_count, delete_next_retry_at, delete_last_error,
+            artifact_type, source_path, artifact_path, filter_hash, actual_topics_json,
+            skipped_reason, priority, policy_dry_run, generation_status, bandwidth_limit_mbps
           )
           SELECT
             file_path, json_path, s3_key, task_id, factory_id, device_id,
@@ -130,7 +189,8 @@ public:
             last_error,
             NULL,
             created_at, updated_at, completed_at,
-            0, NULL, ''
+            0, NULL, '',
+            'raw_mcap', file_path, file_path, '', '', '', 0, 0, 'not_applicable', 0
           FROM upload_state;
         )",
         "Failed to copy upload_state data during migration"
@@ -202,7 +262,7 @@ public:
         device_id TEXT,
         file_size_bytes INTEGER,
         checksum_sha256 TEXT,
-        status TEXT NOT NULL CHECK(status IN ('pending', 'active', 'retry-wait', 'uploaded_wait_ack', 'completed', 'failed')),
+        status TEXT NOT NULL CHECK(status IN ('pending', 'active', 'retry-wait', 'uploaded_wait_ack', 'completed', 'skipped', 'failed')),
         retry_count INTEGER DEFAULT 0,
         last_error TEXT,
         next_retry_at TEXT,
@@ -211,7 +271,17 @@ public:
         completed_at TEXT,
         delete_retry_count INTEGER DEFAULT 0,
         delete_next_retry_at TEXT,
-        delete_last_error TEXT
+        delete_last_error TEXT,
+        artifact_type TEXT DEFAULT 'raw_mcap',
+        source_path TEXT,
+        artifact_path TEXT,
+        filter_hash TEXT,
+        actual_topics_json TEXT,
+        skipped_reason TEXT,
+        priority INTEGER DEFAULT 0,
+        policy_dry_run INTEGER DEFAULT 0,
+        generation_status TEXT DEFAULT 'not_applicable',
+        bandwidth_limit_mbps REAL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS idx_status ON upload_state(status);
       CREATE INDEX IF NOT EXISTS idx_task_id ON upload_state(task_id);
@@ -227,6 +297,7 @@ public:
       // LCOV_EXCL_BR_STOP
     }
 
+    addBandwidthLimitColumnIfNeeded();
     if (schemaNeedsMigration()) {
       migrateSchema();
     }
@@ -276,6 +347,30 @@ public:
     record.delete_last_error = sqlite3_column_text(stmt, 17)
                                  ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 17))
                                  : "";
+    record.artifact_type = sqlite3_column_text(stmt, 18)
+                             ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 18))
+                             : "raw_mcap";
+    record.source_path = sqlite3_column_text(stmt, 19)
+                           ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 19))
+                           : record.file_path;
+    record.artifact_path = sqlite3_column_text(stmt, 20)
+                             ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 20))
+                             : record.file_path;
+    record.filter_hash = sqlite3_column_text(stmt, 21)
+                           ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 21))
+                           : "";
+    record.actual_topics_json = sqlite3_column_text(stmt, 22)
+                                  ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 22))
+                                  : "";
+    record.skipped_reason = sqlite3_column_text(stmt, 23)
+                              ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 23))
+                              : "";
+    record.priority = sqlite3_column_int(stmt, 24);
+    record.policy_dry_run = sqlite3_column_int(stmt, 25) != 0;
+    record.generation_status = sqlite3_column_text(stmt, 26)
+                                 ? reinterpret_cast<const char*>(sqlite3_column_text(stmt, 26))
+                                 : "not_applicable";
+    record.bandwidth_limit_mbps = sqlite3_column_double(stmt, 27);
     // LCOV_EXCL_BR_STOP
     return record;
   }
@@ -297,11 +392,13 @@ bool UploadStateManager::insert(const UploadRecord& record) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
 
   const char* sql = R"(
-    INSERT INTO upload_state 
-    (file_path, json_path, s3_key, task_id, factory_id, device_id, file_size_bytes, 
+    INSERT INTO upload_state
+    (file_path, json_path, s3_key, task_id, factory_id, device_id, file_size_bytes,
      checksum_sha256, status, retry_count, last_error, next_retry_at, created_at, updated_at,
-     delete_retry_count, delete_next_retry_at, delete_last_error)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     delete_retry_count, delete_next_retry_at, delete_last_error,
+     artifact_type, source_path, artifact_path, filter_hash, actual_topics_json, skipped_reason,
+     priority, policy_dry_run, generation_status, bandwidth_limit_mbps)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   )";
 
   sqlite3_stmt* stmt = nullptr;
@@ -312,6 +409,15 @@ bool UploadStateManager::insert(const UploadRecord& record) {
 
   // LCOV_EXCL_BR_START - String stream operations generate exception-safety branches
   std::string now = currentTimestamp();
+  const std::string artifact_type =
+    record.artifact_type.empty() ? "raw_mcap" : record.artifact_type;
+  const std::string source_path =
+    record.source_path.empty() ? record.file_path : record.source_path;
+  const std::string artifact_path =
+    record.artifact_path.empty() && record.status != UploadStatus::SKIPPED ? record.file_path
+                                                                           : record.artifact_path;
+  const std::string generation_status =
+    record.generation_status.empty() ? "not_applicable" : record.generation_status;
   sqlite3_bind_text(stmt, 1, record.file_path.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 2, record.json_path.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 3, record.s3_key.c_str(), -1, SQLITE_TRANSIENT);
@@ -329,6 +435,16 @@ bool UploadStateManager::insert(const UploadRecord& record) {
   sqlite3_bind_int(stmt, 15, record.delete_retry_count);
   sqlite3_bind_text(stmt, 16, record.delete_next_retry_at.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 17, record.delete_last_error.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 18, artifact_type.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 19, source_path.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 20, artifact_path.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 21, record.filter_hash.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 22, record.actual_topics_json.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 23, record.skipped_reason.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(stmt, 24, record.priority);
+  sqlite3_bind_int(stmt, 25, record.policy_dry_run ? 1 : 0);
+  sqlite3_bind_text(stmt, 26, generation_status.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_double(stmt, 27, record.bandwidth_limit_mbps);
 
   rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);
@@ -343,7 +459,7 @@ bool UploadStateManager::updateStatus(
   std::lock_guard<std::mutex> lock(impl_->mutex);
 
   const char* sql = R"(
-    UPDATE upload_state 
+    UPDATE upload_state
     SET status = ?, last_error = ?, next_retry_at = '', updated_at = ?
     WHERE file_path = ?
   )";
@@ -372,7 +488,7 @@ bool UploadStateManager::markCompleted(const std::string& file_path) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
 
   const char* sql = R"(
-    UPDATE upload_state 
+    UPDATE upload_state
     SET status = 'completed', completed_at = ?, updated_at = ?,
         next_retry_at = '',
         delete_retry_count = 0, delete_next_retry_at = NULL, delete_last_error = ''
@@ -462,7 +578,7 @@ bool UploadStateManager::incrementRetry(const std::string& file_path, const std:
   std::lock_guard<std::mutex> lock(impl_->mutex);
 
   const char* sql = R"(
-    UPDATE upload_state 
+    UPDATE upload_state
     SET retry_count = retry_count + 1, last_error = ?, updated_at = ?
     WHERE file_path = ?
   )";
@@ -541,6 +657,33 @@ std::optional<UploadRecord> UploadStateManager::getByTaskId(const std::string& t
   }
 
   sqlite3_bind_text(stmt, 1, task_id.c_str(), -1, SQLITE_TRANSIENT);
+
+  rc = sqlite3_step(stmt);
+  if (rc == SQLITE_ROW) {
+    UploadRecord record = Impl::parseRecord(stmt);
+    sqlite3_finalize(stmt);
+    return record;
+  }
+
+  sqlite3_finalize(stmt);
+  return std::nullopt;
+}
+
+std::optional<UploadRecord> UploadStateManager::getBySourcePath(const std::string& source_path) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+
+  const char* sql =
+    "SELECT * FROM upload_state WHERE source_path = ? OR file_path = ? "
+    "ORDER BY created_at DESC, rowid DESC LIMIT 1";
+
+  sqlite3_stmt* stmt = nullptr;
+  int rc = sqlite3_prepare_v2(impl_->db, sql, -1, &stmt, nullptr);
+  if (rc != SQLITE_OK) {
+    return std::nullopt;
+  }
+
+  sqlite3_bind_text(stmt, 1, source_path.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, source_path.c_str(), -1, SQLITE_TRANSIENT);
 
   rc = sqlite3_step(stmt);
   if (rc == SQLITE_ROW) {
@@ -719,6 +862,62 @@ bool UploadStateManager::updateDeleteRetry(
   sqlite3_bind_text(stmt, 3, error.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 4, now.c_str(), -1, SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 5, file_path.c_str(), -1, SQLITE_TRANSIENT);
+
+  rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+
+  return rc == SQLITE_DONE && sqlite3_changes(impl_->db) > 0;
+}
+
+bool UploadStateManager::updateArtifactMetadata(
+  const std::string& file_path, const UploadArtifactMetadata& metadata
+) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+
+  const char* sql = R"(
+    UPDATE upload_state
+    SET artifact_type = ?,
+        source_path = ?,
+        artifact_path = ?,
+        filter_hash = ?,
+        actual_topics_json = ?,
+        skipped_reason = ?,
+        priority = ?,
+        bandwidth_limit_mbps = ?,
+        policy_dry_run = ?,
+        generation_status = ?,
+        updated_at = ?
+    WHERE file_path = ?
+  )";
+
+  sqlite3_stmt* stmt = nullptr;
+  int rc = sqlite3_prepare_v2(impl_->db, sql, -1, &stmt, nullptr);
+  if (rc != SQLITE_OK) {
+    return false;
+  }
+
+  const std::string artifact_type =
+    metadata.artifact_type.empty() ? "raw_mcap" : metadata.artifact_type;
+  const std::string source_path = metadata.source_path.empty() ? file_path : metadata.source_path;
+  const std::string generation_status =
+    metadata.generation_status.empty() ? "not_applicable" : metadata.generation_status;
+  const std::string artifact_path = metadata.artifact_path.empty() && generation_status != "skipped"
+                                      ? file_path
+                                      : metadata.artifact_path;
+  const std::string now = currentTimestamp();
+
+  sqlite3_bind_text(stmt, 1, artifact_type.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 2, source_path.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 3, artifact_path.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 4, metadata.filter_hash.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 5, metadata.actual_topics_json.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 6, metadata.skipped_reason.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_int(stmt, 7, metadata.priority);
+  sqlite3_bind_double(stmt, 8, metadata.bandwidth_limit_mbps);
+  sqlite3_bind_int(stmt, 9, metadata.policy_dry_run ? 1 : 0);
+  sqlite3_bind_text(stmt, 10, generation_status.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 11, now.c_str(), -1, SQLITE_TRANSIENT);
+  sqlite3_bind_text(stmt, 12, file_path.c_str(), -1, SQLITE_TRANSIENT);
 
   rc = sqlite3_step(stmt);
   sqlite3_finalize(stmt);

@@ -33,6 +33,7 @@ struct S3Config {
   // Multipart upload settings (TransferManager automatically uses multipart for files > 5MB)
   uint64_t part_size = 64 * 1024 * 1024;  // 64MB per part (minimum 5MB, maximum 5GB for S3)
   int executor_thread_count = 4;          // Thread pool size for concurrent part uploads
+  double bandwidth_limit_mbps = 0.0;      // Process-wide outbound cap in network Mbps, 0 disabled
 
   // Timeouts (in milliseconds)
   int connect_timeout_ms = 10000;

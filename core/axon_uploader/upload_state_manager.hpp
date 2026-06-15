@@ -25,6 +25,7 @@ enum class UploadStatus {
   RETRY_WAIT,          // Waiting for retry backoff before next attempt
   UPLOADED_WAIT_ACK,   // Uploaded to S3, waiting for fleet ACK before finalize
   COMPLETED,           // Successfully uploaded
+  SKIPPED,             // Upload intentionally skipped by policy
   FAILED               // Permanently failed (exceeded retries)
 };
 
@@ -43,6 +44,8 @@ inline std::string uploadStatusToString(UploadStatus status) {
       return "uploaded_wait_ack";
     case UploadStatus::COMPLETED:
       return "completed";
+    case UploadStatus::SKIPPED:
+      return "skipped";
     case UploadStatus::FAILED:
       return "failed";
     default:
@@ -59,6 +62,7 @@ inline UploadStatus uploadStatusFromString(const std::string& str) {
   if (str == "retry-wait" || str == "retry_wait") return UploadStatus::RETRY_WAIT;
   if (str == "uploaded_wait_ack") return UploadStatus::UPLOADED_WAIT_ACK;
   if (str == "completed") return UploadStatus::COMPLETED;
+  if (str == "skipped") return UploadStatus::SKIPPED;
   if (str == "failed") return UploadStatus::FAILED;
   return UploadStatus::PENDING;  // Default
 }
@@ -85,12 +89,40 @@ struct UploadRecord {
   int delete_retry_count;            // Retry count for post-ACK local cleanup
   std::string delete_next_retry_at;  // Next cleanup retry time (ISO 8601)
   std::string delete_last_error;     // Last cleanup error
+  std::string artifact_type;         // raw_mcap or filtered_mcap
+  std::string source_path;           // Original source MCAP path
+  std::string artifact_path;         // Local upload artifact path
+  std::string filter_hash;           // Policy/filter hash for generated artifact
+  std::string actual_topics_json;    // JSON array of actual uploaded topics
+  std::string skipped_reason;        // Reason when policy skipped artifact generation
+  int priority;                      // Upload policy priority
+  double bandwidth_limit_mbps;       // Optional per-upload cap in network Mbps, 0 disabled
+  bool policy_dry_run;               // Policy evaluated without changing upload artifact
+  std::string generation_status;     // not_applicable, generated, reused, skipped, dry_run, failed
 
   UploadRecord()
       : file_size_bytes(0)
       , status(UploadStatus::PENDING)
       , retry_count(0)
-      , delete_retry_count(0) {}
+      , delete_retry_count(0)
+      , artifact_type("raw_mcap")
+      , priority(0)
+      , bandwidth_limit_mbps(0.0)
+      , policy_dry_run(false)
+      , generation_status("not_applicable") {}
+};
+
+struct UploadArtifactMetadata {
+  std::string artifact_type{"raw_mcap"};
+  std::string source_path;
+  std::string artifact_path;
+  std::string filter_hash;
+  std::string actual_topics_json;
+  std::string skipped_reason;
+  int priority{0};
+  double bandwidth_limit_mbps{0.0};
+  bool policy_dry_run{false};
+  std::string generation_status{"not_applicable"};
 };
 
 /**
@@ -210,6 +242,11 @@ public:
   std::optional<UploadRecord> getByTaskId(const std::string& task_id);
 
   /**
+   * Get the most recent upload record for an original source MCAP path.
+   */
+  std::optional<UploadRecord> getBySourcePath(const std::string& source_path);
+
+  /**
    * Get records by status
    */
   std::vector<UploadRecord> getByStatus(UploadStatus status);
@@ -260,6 +297,11 @@ public:
     const std::string& file_path, int retry_count, const std::string& next_retry_at,
     const std::string& error
   );
+
+  /**
+   * Update upload artifact and policy metadata fields.
+   */
+  bool updateArtifactMetadata(const std::string& file_path, const UploadArtifactMetadata& metadata);
 
   /**
    * Delete records older than specified age

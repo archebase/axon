@@ -30,13 +30,19 @@ struct UploadItem {
   std::string device_id;        // Device identifier
   std::string checksum_sha256;  // Pre-computed checksum from recorder
   uint64_t file_size_bytes;     // File size for progress tracking
-  int retry_count = 0;          // Number of retry attempts
+  int priority = 0;             // Higher values are uploaded before lower-priority pending work
+  double bandwidth_limit_mbps = 0.0;  // Optional per-upload cap in network Mbps, 0 disabled
+  uint64_t queue_sequence = 0;        // FIFO tie-breaker within the same priority
+  int retry_count = 0;                // Number of retry attempts
   std::chrono::steady_clock::time_point created_at;
   std::chrono::steady_clock::time_point next_retry_at;
 
   // Default constructor
   UploadItem()
       : file_size_bytes(0)
+      , priority(0)
+      , bandwidth_limit_mbps(0.0)
+      , queue_sequence(0)
       , retry_count(0)
       , created_at(std::chrono::steady_clock::now()) {}
 
@@ -72,14 +78,18 @@ struct RetryItemComparator {
  *
  * This queue supports:
  * - Single producer (recorder) adding items
- * - Multiple consumers (upload workers) dequeuing items
+ * - Multiple consumers (upload workers) dequeuing priority-ordered items
  * - Retry queue with delayed processing
  *
  * The queue uses mutex-based synchronization for simplicity and correctness.
- * For higher throughput, a lock-free SPSC queue could be used for the main queue.
+ * For higher throughput, a lock-free priority scheduler could replace the main queue.
  */
 class UploadQueue {
 public:
+  // After this many priority-ordered dequeues while lower-priority work waits,
+  // promote the oldest lower-priority item once to prevent starvation.
+  static constexpr uint32_t kFairnessDequeueWindow = 8;
+
   /**
    * Create an upload queue with specified capacity
    *
@@ -165,12 +175,14 @@ public:
 private:
   // Move ready retry items to main queue
   void process_retry_queue();
+  std::optional<UploadItem> pop_next_pending_locked();
 
   mutable std::mutex mutex_;
   std::condition_variable cv_;
 
-  // Main queue for new items
-  std::queue<UploadItem> main_queue_;
+  // Pending queue for new and ready-retry items. Dequeue scans this vector so
+  // priority ordering can include bounded anti-starvation aging.
+  std::vector<UploadItem> main_queue_;
 
   // Retry queue (priority queue by next_retry_at)
   std::priority_queue<UploadItem, std::vector<UploadItem>, RetryItemComparator> retry_queue_;
@@ -178,6 +190,8 @@ private:
   size_t capacity_;
   std::atomic<bool> shutdown_{false};
   std::atomic<uint64_t> pending_bytes_{0};
+  uint64_t next_queue_sequence_{0};
+  uint32_t priority_dequeue_streak_{0};
 };
 
 }  // namespace uploader

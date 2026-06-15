@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <string>
+#include <vector>
 
 namespace axon {
 namespace transfer {
@@ -49,6 +50,37 @@ struct RetryConfig {
   double backoff_base{2.0};
 };
 
+struct PolicyFilterSet {
+  std::vector<std::string> include_exact;
+  std::vector<std::string> include_regex;
+  std::vector<std::string> exclude_exact;
+  std::vector<std::string> exclude_regex;
+};
+
+struct PolicyTriggerConfig {
+  bool on_task_complete{true};
+  double min_file_size_mb{0.0};
+  int interval_sec{0};
+};
+
+struct PolicyRuleConfig {
+  std::string name;
+  int priority{0};
+  PolicyFilterSet topics;
+  PolicyFilterSet message_types;
+  PolicyTriggerConfig trigger;
+  double bandwidth_limit_mbps{0.0};
+};
+
+struct UploadPolicyConfig {
+  bool enabled{false};
+  bool dry_run{false};
+  std::string staging_dir{"/var/lib/axon/transfer/staging"};
+  int staging_cleanup_age_hours{168};
+  int staging_cleanup_interval_ms{3600000};
+  std::vector<PolicyRuleConfig> rules;
+};
+
 struct UploaderConfig {
   struct CleanupRetryConfig {
     int max_retries{5};
@@ -61,9 +93,11 @@ struct UploaderConfig {
   bool delete_after_upload{true};
   std::string failed_uploads_dir{"/tmp/axon/transfer/failed_uploads/"};
   int num_workers{2};
+  double bandwidth_limit_mbps{0.0};
   CleanupRetryConfig cleanup_retry;
   S3Config s3;
   RetryConfig retry;
+  UploadPolicyConfig policy;
 };
 
 struct TransferConfig {

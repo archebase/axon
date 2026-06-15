@@ -72,6 +72,12 @@ FileUploadResult uploadSingleFileImpl(
   const IFileSystem& filesystem, S3Client* s3_client, ProgressCallback progress_cb = nullptr
 );
 
+/**
+ * Resolve the per-upload bandwidth cap after applying the process-wide ceiling.
+ * Returns 0 when neither limit is enabled.
+ */
+double effectiveUploadBandwidthLimitMbps(double process_limit_mbps, double upload_limit_mbps);
+
 }  // namespace uploader
 }  // namespace axon
 

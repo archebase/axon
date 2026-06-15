@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -34,6 +35,7 @@ struct UploaderConfig {
 
   // Worker configuration
   int num_workers = 2;
+  double bandwidth_limit_mbps = 0.0;  // Process-wide outbound cap in network Mbps, 0 disabled
 
   // State persistence
   std::string state_db_path = "/axon/transfer/transfer_state.db";
@@ -58,6 +60,7 @@ struct UploaderStats {
   std::atomic<uint64_t> files_failed{0};
   std::atomic<uint64_t> bytes_uploaded{0};
   std::atomic<uint64_t> current_upload_bytes_per_sec{0};
+  std::atomic<uint64_t> bandwidth_limit_bytes_per_sec{0};
   std::atomic<uint64_t> files_recovered_from_state{0};
 };
 
@@ -174,11 +177,14 @@ public:
    * @param factory_id Factory identifier
    * @param device_id Device identifier
    * @param checksum_sha256 Pre-computed SHA-256 checksum, or empty to compute during enqueue
+   * @param priority Higher values are scheduled before lower-priority pending uploads
+   * @param bandwidth_limit_mbps Optional per-upload cap in network Mbps, 0 disabled
    * @return true if the upload was persisted and queued, false if validation or queueing failed
    */
   bool enqueue(
     const std::string& mcap_path, const std::string& json_path, const std::string& task_id,
-    const std::string& factory_id, const std::string& device_id, const std::string& checksum_sha256
+    const std::string& factory_id, const std::string& device_id, const std::string& checksum_sha256,
+    int priority = 0, double bandwidth_limit_mbps = 0.0
   );
 
   /**
@@ -211,8 +217,12 @@ private:
   // Upload a single file (MCAP or JSON)
   // Returns result - caller (processItem) handles retry logic with complete item context
   FileUploadResult uploadSingleFile(
-    const std::string& local_path, const std::string& s3_key, const std::string& checksum
+    const std::string& local_path, const std::string& s3_key, const std::string& checksum,
+    double bandwidth_limit_mbps
   );
+
+  // Get the S3 client whose write limiter matches the effective upload cap.
+  S3Client& s3ClientForBandwidthLimit(double bandwidth_limit_mbps);
 
   // Construct S3 key from components
   std::string constructS3Key(
@@ -241,6 +251,8 @@ private:
   UploaderConfig config_;
   std::unique_ptr<UploadQueue> queue_;
   std::unique_ptr<S3Client> s3_client_;
+  std::map<uint64_t, std::unique_ptr<S3Client>> bandwidth_limited_s3_clients_;
+  std::mutex s3_client_mutex_;
   std::unique_ptr<UploadStateManager> state_manager_;
   std::unique_ptr<RetryHandler> retry_handler_;
 

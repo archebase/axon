@@ -267,7 +267,9 @@ TEST_F(EdgeUploaderMockedTest, EnqueueMcapOnlyWithoutSidecar) {
 
   {
     EdgeUploader uploader(config);
-    EXPECT_TRUE(uploader.enqueue(mcap_path.string(), "", "task_001", "factory", "device", ""));
+    EXPECT_TRUE(
+      uploader.enqueue(mcap_path.string(), "", "task_001", "factory", "device", "", 7, 2.5)
+    );
     EXPECT_EQ(uploader.stats().files_pending.load(), 1);
   }
 
@@ -282,6 +284,28 @@ TEST_F(EdgeUploaderMockedTest, EnqueueMcapOnlyWithoutSidecar) {
   EXPECT_NE(record->s3_key.find("factory/device/"), std::string::npos);
   EXPECT_TRUE(ends_with(record->s3_key, "/task_001.mcap"));
   EXPECT_EQ(record->status, UploadStatus::PENDING);
+  EXPECT_EQ(record->priority, 7);
+  EXPECT_DOUBLE_EQ(record->bandwidth_limit_mbps, 2.5);
+}
+
+TEST_F(EdgeUploaderMockedTest, BandwidthLimitInitializesStatsAndS3Config) {
+  auto config = make_test_config(test_dir_);
+  config.bandwidth_limit_mbps = 8.0;
+
+  EdgeUploader uploader(config);
+
+  EXPECT_DOUBLE_EQ(uploader.config().bandwidth_limit_mbps, 8.0);
+  EXPECT_DOUBLE_EQ(uploader.config().s3.bandwidth_limit_mbps, 8.0);
+  EXPECT_EQ(uploader.stats().bandwidth_limit_bytes_per_sec.load(), 1000000);
+}
+
+TEST_F(EdgeUploaderMockedTest, EffectiveUploadBandwidthLimitKeepsGlobalCeiling) {
+  EXPECT_DOUBLE_EQ(effectiveUploadBandwidthLimitMbps(0.0, 0.0), 0.0);
+  EXPECT_DOUBLE_EQ(effectiveUploadBandwidthLimitMbps(0.0, 5.0), 5.0);
+  EXPECT_DOUBLE_EQ(effectiveUploadBandwidthLimitMbps(8.0, 0.0), 8.0);
+  EXPECT_DOUBLE_EQ(effectiveUploadBandwidthLimitMbps(8.0, 12.0), 8.0);
+  EXPECT_DOUBLE_EQ(effectiveUploadBandwidthLimitMbps(8.0, 3.0), 8.0);
+  EXPECT_DOUBLE_EQ(effectiveUploadBandwidthLimitMbps(-1.0, 2.0), 2.0);
 }
 
 TEST_F(EdgeUploaderMockedTest, EnqueuePairedMcapJsonPreservesSidecarCompatibility) {
