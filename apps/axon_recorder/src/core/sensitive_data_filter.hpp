@@ -22,8 +22,22 @@ inline std::string lowercase_copy(const std::string& value) {
   return out;
 }
 
+inline bool ends_with(const std::string& value, const std::string& suffix) {
+  return value.size() >= suffix.size() &&
+         value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+inline bool is_sensitive_file_reference_key(const std::string& lower_key) {
+  return lower_key == "token_file" || lower_key == "secret_file" || lower_key == "key_file" ||
+         ends_with(lower_key, "_token_file") || ends_with(lower_key, "_secret_file") ||
+         ends_with(lower_key, "_key_file");
+}
+
 inline bool is_sensitive_key(const std::string& key) {
   const std::string lower = lowercase_copy(key);
+  if (is_sensitive_file_reference_key(lower)) {
+    return false;
+  }
   return lower.find("token") != std::string::npos || lower.find("secret") != std::string::npos ||
          lower.find("password") != std::string::npos ||
          lower.find("credential") != std::string::npos ||

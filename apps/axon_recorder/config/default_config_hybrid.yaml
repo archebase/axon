@@ -27,8 +27,13 @@ recording:
     enabled: true
     max_messages: 256
     max_bytes_mb: 8
-    flush_interval_ms: 20
-    queue_capacity: 4096
+    flush_interval_ms: 10
+    queue_capacity: 8192
+  topic_policy:
+    allow_exact: []
+    allow_regex: []
+    deny_exact: []
+    deny_regex: []
   max_disk_usage_gb: 100
   disk_usage:
     enabled: true
@@ -90,6 +95,7 @@ rpc:
   ws_client:
     url: ws://localhost:8090/rpc
     auth_token: ""
+    auth_token_file: ""
     reconnect_initial_delay_ms: 1000
     reconnect_backoff_multiplier: 2.0
     reconnect_max_delay_ms: 60000
@@ -105,3 +111,12 @@ rpc:
 http_server:
   host: "0.0.0.0"
   port: 8765
+  auth_token: ""
+  auth_token_file: ""
+
+security:
+  strict_local_http: false
+  callback_allowlist:
+    allowed_schemes: []
+    allowed_hosts: []
+    allowed_path_prefixes: []

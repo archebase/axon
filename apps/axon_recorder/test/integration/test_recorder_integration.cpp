@@ -18,22 +18,156 @@
  * without a ROS environment.
  */
 
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "../src/config/task_config.hpp"
 #include "../src/core/recorder.hpp"
+#include "../src/http/rpc_auth.hpp"
 #include "../src/state/state_machine.hpp"
 
 using namespace axon::recorder;
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+using tcp = asio::ip::tcp;
+
+namespace {
+
+uint16_t find_free_port_pair() {
+  for (uint16_t port = 25000; port < 32000; port += 2) {
+    boost::system::error_code ec1;
+    boost::system::error_code ec2;
+    asio::io_context ioc;
+    tcp::acceptor http_acceptor(ioc);
+    tcp::acceptor ws_acceptor(ioc);
+    http_acceptor.open(tcp::v4(), ec1);
+    ws_acceptor.open(tcp::v4(), ec2);
+    if (ec1 || ec2) {
+      continue;
+    }
+    http_acceptor.set_option(asio::socket_base::reuse_address(true), ec1);
+    ws_acceptor.set_option(asio::socket_base::reuse_address(true), ec2);
+    http_acceptor.bind({asio::ip::make_address("127.0.0.1"), port}, ec1);
+    ws_acceptor.bind({asio::ip::make_address("127.0.0.1"), static_cast<uint16_t>(port + 1)}, ec2);
+    if (!ec1 && !ec2) {
+      return port;
+    }
+  }
+  throw std::runtime_error("failed to find free HTTP/WebSocket port pair");
+}
+
+http::response<http::string_body> send_http_request(
+  uint16_t port, http::verb method, const std::string& target,
+  const nlohmann::json& body = nlohmann::json(),
+  const std::vector<std::pair<std::string, std::string>>& headers = {}
+) {
+  asio::io_context ioc;
+  tcp::resolver resolver(ioc);
+  beast::tcp_stream stream(ioc);
+  auto const results = resolver.resolve("127.0.0.1", std::to_string(port));
+  boost::system::error_code connect_error;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    stream.connect(results, connect_error);
+    if (!connect_error) {
+      break;
+    }
+
+    boost::system::error_code close_error;
+    stream.socket().close(close_error);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  if (connect_error) {
+    throw boost::system::system_error(connect_error);
+  }
+
+  http::request<http::string_body> request{method, target, 11};
+  request.set(http::field::host, "127.0.0.1");
+  request.set(http::field::user_agent, "test_recorder_integration");
+  for (const auto& [name, value] : headers) {
+    request.set(name, value);
+  }
+  if (!body.is_null()) {
+    request.set(http::field::content_type, "application/json");
+    request.body() = body.dump();
+  }
+  request.prepare_payload();
+  http::write(stream, request);
+
+  beast::flat_buffer buffer;
+  http::response<http::string_body> response;
+  http::read(stream, buffer, response);
+  beast::error_code ec;
+  stream.socket().shutdown(tcp::socket::shutdown_both, ec);
+  return response;
+}
+
+nlohmann::json parse_response_json(const http::response<http::string_body>& response) {
+  return nlohmann::json::parse(response.body());
+}
+
+bool resolved_topics_contains(const nlohmann::json& topics, const std::string& topic) {
+  for (const auto& item : topics) {
+    if (item.value("topic", std::string{}) == topic) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool resolved_topic_required_is(
+  const nlohmann::json& topics, const std::string& topic, bool required
+) {
+  for (const auto& item : topics) {
+    if (item.value("topic", std::string{}) == topic) {
+      return item.value("required", false) == required;
+    }
+  }
+  return false;
+}
+
+bool resolved_topic_string_field_is(
+  const nlohmann::json& topics, const std::string& topic, const std::string& field,
+  const std::string& expected
+) {
+  for (const auto& item : topics) {
+    if (item.value("topic", std::string{}) == topic) {
+      return item.value(field, std::string{}) == expected;
+    }
+  }
+  return false;
+}
+
+bool excluded_topic_reason_contains(
+  const nlohmann::json& excluded_topics, const std::string& topic, const std::string& fragment
+) {
+  for (const auto& item : excluded_topics) {
+    if (item.value("topic", std::string{}) == topic &&
+        item.value("reason", std::string{}).find(fragment) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 // ============================================================================
 // Mock Plugin for Testing
@@ -207,8 +341,14 @@ protected:
     test_dir_ = std::filesystem::temp_directory_path() / "axon_recorder_test";
     std::filesystem::create_directories(test_dir_);
 
-    // Create mock plugin shared library
+// Use the CMake-built mock plugin when available. The fallback path keeps the
+// fixture usable for ad-hoc standalone builds, but tests that start recording
+// require the shared object to exist.
+#ifdef AXON_RECORDER_MOCK_MIDDLEWARE_PATH
+    mock_plugin_path_ = AXON_RECORDER_MOCK_MIDDLEWARE_PATH;
+#else
     mock_plugin_path_ = test_dir_ / "libmock_plugin.so";
+#endif
     create_mock_plugin_library();
 
     // Initialize recorder configuration
@@ -227,9 +367,11 @@ protected:
   }
 
   void create_mock_plugin_library() {
-    // For this test, we'll use the mock plugin compiled into the test executable
-    // In a real scenario, this would be a separate .so file
-    // For now, we'll just note the path
+#ifdef AXON_RECORDER_MOCK_MIDDLEWARE_PATH
+    if (!std::filesystem::exists(mock_plugin_path_)) {
+      throw std::runtime_error("mock middleware plugin not found: " + mock_plugin_path_.string());
+    }
+#endif
   }
 
   std::string get_test_mcap_path() const {
@@ -387,6 +529,284 @@ TEST_F(AxonRecorderIntegrationTest, SubscriptionConfiguration) {
   EXPECT_EQ(recorder.get_state(), RecorderState::IDLE);
 }
 
+TEST_F(AxonRecorderIntegrationTest, TopicPolicyFiltersStaticAndManualResolvedTopics) {
+  AxonRecorder recorder;
+  config_.plugin_path = "";
+  config_.subscriptions.clear();
+  config_.subscriptions.push_back({"/nav/odom", "nav_msgs/msg/Odometry"});
+  config_.subscriptions.push_back({"/camera/front/image_raw", "sensor_msgs/msg/Image"});
+  config_.subscriptions.push_back({"/camera/debug", "sensor_msgs/msg/Image"});
+  config_.subscriptions.push_back({"/debug/raw", "std_msgs/msg/String"});
+  config_.recording.topic_policy.allow_exact = {"/nav/odom"};
+  config_.recording.topic_policy.allow_regex = {"^/camera/.*"};
+  config_.recording.topic_policy.deny_exact = {"/camera/debug"};
+  config_.recording.topic_policy.deny_regex = {"^/debug/.*"};
+
+  ASSERT_TRUE(recorder.initialize(config_));
+
+  const uint16_t port = find_free_port_pair();
+  ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port)) << recorder.get_last_error();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  auto config_response = send_http_request(
+    port,
+    http::verb::post,
+    "/rpc/config",
+    {{"task_config", {{"task_id", "topic_policy_task"}, {"device_id", "robot_01"}}}}
+  );
+  ASSERT_EQ(config_response.result(), http::status::ok);
+  const auto config_body = parse_response_json(config_response);
+  ASSERT_TRUE(config_body.value("success", false)) << config_response.body();
+  EXPECT_EQ("ready", config_body["data"].value("state", std::string{}));
+
+  auto resolved_response = send_http_request(port, http::verb::get, "/rpc/resolved_topics");
+  ASSERT_EQ(resolved_response.result(), http::status::ok);
+  const auto resolved_body = parse_response_json(resolved_response);
+  ASSERT_TRUE(resolved_body.value("success", false)) << resolved_response.body();
+  const auto& resolved_topics = resolved_body["data"]["resolved_topics"];
+  EXPECT_TRUE(resolved_topics_contains(resolved_topics, "/nav/odom"));
+  EXPECT_TRUE(resolved_topics_contains(resolved_topics, "/camera/front/image_raw"));
+  EXPECT_FALSE(resolved_topics_contains(resolved_topics, "/camera/debug"));
+  EXPECT_FALSE(resolved_topics_contains(resolved_topics, "/debug/raw"));
+
+  auto denied_response = send_http_request(
+    port,
+    http::verb::post,
+    "/rpc/subscribe_topic",
+    {{"topic", "/camera/debug"}, {"message_type", "sensor_msgs/msg/Image"}}
+  );
+  ASSERT_EQ(denied_response.result(), http::status::ok);
+  const auto denied_body = parse_response_json(denied_response);
+  EXPECT_FALSE(denied_body.value("success", true));
+  EXPECT_NE(denied_body.value("message", std::string{}).find("not allowed"), std::string::npos);
+  ASSERT_TRUE(denied_body["data"].contains("topic_policy"));
+  EXPECT_EQ("allow_list", denied_body["data"]["topic_policy"].value("allow_mode", std::string{}));
+
+  auto allowed_response = send_http_request(
+    port,
+    http::verb::post,
+    "/rpc/subscribe_topic",
+    {{"topic", "/camera/side/image_raw"}, {"message_type", "sensor_msgs/msg/Image"}}
+  );
+  ASSERT_EQ(allowed_response.result(), http::status::ok);
+  const auto allowed_body = parse_response_json(allowed_response);
+  ASSERT_TRUE(allowed_body.value("success", false)) << allowed_response.body();
+  EXPECT_TRUE(
+    resolved_topics_contains(allowed_body["data"]["resolved_topics"], "/camera/side/image_raw")
+  );
+
+  auto status_response = send_http_request(port, http::verb::get, "/rpc/status");
+  ASSERT_EQ(status_response.result(), http::status::ok);
+  const auto status_body = parse_response_json(status_response);
+  ASSERT_TRUE(status_body.value("success", false)) << status_response.body();
+  const auto& policy = status_body["data"]["resolved_topic_policy"];
+  EXPECT_TRUE(policy.value("enabled", false));
+  EXPECT_EQ("allow_list", policy.value("allow_mode", std::string{}));
+  EXPECT_TRUE(
+    excluded_topic_reason_contains(policy["excluded_topics"], "/camera/debug", "deny_exact")
+  );
+  EXPECT_TRUE(
+    excluded_topic_reason_contains(policy["excluded_topics"], "/debug/raw", "deny_regex")
+  );
+
+  recorder.stop_http_server();
+}
+
+TEST_F(AxonRecorderIntegrationTest, RequiredTopicDeniedByPolicyFailsInitialize) {
+  AxonRecorder recorder;
+  config_.plugin_path = "";
+  config_.subscriptions.clear();
+
+  SubscriptionConfig required_sub;
+  required_sub.topic_name = "/critical/odom";
+  required_sub.message_type = "nav_msgs/msg/Odometry";
+  required_sub.required = true;
+  config_.subscriptions.push_back(required_sub);
+  config_.recording.topic_policy.deny_exact = {"/critical/odom"};
+
+  EXPECT_FALSE(recorder.initialize(config_));
+  EXPECT_NE(recorder.get_last_error().find("Required topic '/critical/odom'"), std::string::npos);
+}
+
+TEST_F(AxonRecorderIntegrationTest, ReadyTopicEditsFreezeWhenRecordingStarts) {
+#ifndef AXON_RECORDER_MOCK_MIDDLEWARE_PATH
+  GTEST_SKIP() << "CMake-built mock middleware plugin path is not available";
+#endif
+
+  AxonRecorder recorder;
+  config_.subscriptions.clear();
+  config_.subscriptions.push_back({"/test/topic1", "std_msgs/String"});
+  config_.subscriptions.push_back({"/test/topic2", "std_msgs/String"});
+  config_.subscriptions[0].required = true;
+
+  ASSERT_TRUE(recorder.initialize(config_)) << recorder.get_last_error();
+
+  const uint16_t port = find_free_port_pair();
+  ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port)) << recorder.get_last_error();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  auto config_response = send_http_request(
+    port,
+    http::verb::post,
+    "/rpc/config",
+    {{"task_config", {{"task_id", "selective_start_task"}, {"device_id", "robot_01"}}}}
+  );
+  ASSERT_EQ(config_response.result(), http::status::ok);
+  const auto config_body = parse_response_json(config_response);
+  ASSERT_TRUE(config_body.value("success", false)) << config_response.body();
+
+  auto subscribe_response =
+    send_http_request(port, http::verb::post, "/rpc/subscribe_topic", {{"topic", "/test/topic3"}});
+  ASSERT_EQ(subscribe_response.result(), http::status::ok);
+  const auto subscribe_body = parse_response_json(subscribe_response);
+  ASSERT_TRUE(subscribe_body.value("success", false)) << subscribe_response.body();
+  ASSERT_TRUE(resolved_topic_string_field_is(
+    subscribe_body["data"]["resolved_topics"], "/test/topic3", "message_type", "std_msgs/String"
+  ));
+  EXPECT_TRUE(resolved_topic_string_field_is(
+    subscribe_body["data"]["resolved_topics"], "/test/topic3", "source", "discovered"
+  ));
+
+  auto required_unsubscribe_response = send_http_request(
+    port, http::verb::post, "/rpc/unsubscribe_topic", {{"topic", "/test/topic1"}}
+  );
+  ASSERT_EQ(required_unsubscribe_response.result(), http::status::ok);
+  const auto required_unsubscribe_body = parse_response_json(required_unsubscribe_response);
+  EXPECT_FALSE(required_unsubscribe_body.value("success", true));
+  EXPECT_NE(
+    required_unsubscribe_body.value("message", std::string{}).find("Cannot unsubscribe required"),
+    std::string::npos
+  );
+
+  auto unsubscribe_response = send_http_request(
+    port, http::verb::post, "/rpc/unsubscribe_topic", {{"topic", "/test/topic2"}}
+  );
+  ASSERT_EQ(unsubscribe_response.result(), http::status::ok);
+  const auto unsubscribe_body = parse_response_json(unsubscribe_response);
+  ASSERT_TRUE(unsubscribe_body.value("success", false)) << unsubscribe_response.body();
+  const auto& ready_topics = unsubscribe_body["data"]["resolved_topics"];
+  EXPECT_TRUE(resolved_topics_contains(ready_topics, "/test/topic1"));
+  EXPECT_TRUE(resolved_topic_required_is(ready_topics, "/test/topic1", true));
+  EXPECT_TRUE(resolved_topics_contains(ready_topics, "/test/topic3"));
+  EXPECT_FALSE(resolved_topics_contains(ready_topics, "/test/topic2"));
+
+  auto begin_response =
+    send_http_request(port, http::verb::post, "/rpc/begin", {{"task_id", "selective_start_task"}});
+  ASSERT_EQ(begin_response.result(), http::status::ok);
+  const auto begin_body = parse_response_json(begin_response);
+  ASSERT_TRUE(begin_body.value("success", false)) << begin_response.body();
+  EXPECT_EQ("recording", begin_body["data"].value("state", std::string{}));
+
+  auto status_response = send_http_request(port, http::verb::get, "/rpc/status");
+  ASSERT_EQ(status_response.result(), http::status::ok);
+  const auto status_body = parse_response_json(status_response);
+  ASSERT_TRUE(status_body.value("success", false)) << status_response.body();
+  const auto& frozen_topics = status_body["data"]["resolved_topics"];
+  EXPECT_TRUE(resolved_topics_contains(frozen_topics, "/test/topic1"));
+  EXPECT_TRUE(resolved_topic_required_is(frozen_topics, "/test/topic1", true));
+  EXPECT_TRUE(resolved_topics_contains(frozen_topics, "/test/topic3"));
+  EXPECT_FALSE(resolved_topics_contains(frozen_topics, "/test/topic2"));
+  for (const auto& topic : frozen_topics) {
+    EXPECT_EQ("frozen", topic.value("source", std::string{}));
+  }
+
+  auto finish_response =
+    send_http_request(port, http::verb::post, "/rpc/finish", {{"task_id", "selective_start_task"}});
+  ASSERT_EQ(finish_response.result(), http::status::ok);
+  const auto finish_body = parse_response_json(finish_response);
+  ASSERT_TRUE(finish_body.value("success", false)) << finish_response.body();
+
+  recorder.stop_http_server();
+}
+
+TEST_F(AxonRecorderIntegrationTest, RegexSubscriptionsExpandFromMiddlewareDiscovery) {
+#ifndef AXON_RECORDER_MOCK_MIDDLEWARE_PATH
+  GTEST_SKIP() << "CMake-built mock middleware plugin path is not available";
+#endif
+
+  AxonRecorder recorder;
+  config_.subscriptions.clear();
+
+  SubscriptionConfig regex_sub;
+  regex_sub.topic_regex = "^/regex/(one|two)$";
+  regex_sub.required = true;
+  regex_sub.qos_depth = 7;
+  config_.subscriptions.push_back(regex_sub);
+
+  ASSERT_TRUE(recorder.initialize(config_)) << recorder.get_last_error();
+
+  const uint16_t port = find_free_port_pair();
+  ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port)) << recorder.get_last_error();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  auto config_response = send_http_request(
+    port,
+    http::verb::post,
+    "/rpc/config",
+    {{"task_config", {{"task_id", "regex_selective_task"}, {"device_id", "robot_01"}}}}
+  );
+  ASSERT_EQ(config_response.result(), http::status::ok);
+  const auto config_body = parse_response_json(config_response);
+  ASSERT_TRUE(config_body.value("success", false)) << config_response.body();
+  EXPECT_EQ("ready", config_body["data"].value("state", std::string{}));
+
+  auto resolved_response = send_http_request(port, http::verb::get, "/rpc/resolved_topics");
+  ASSERT_EQ(resolved_response.result(), http::status::ok);
+  const auto resolved_body = parse_response_json(resolved_response);
+  ASSERT_TRUE(resolved_body.value("success", false)) << resolved_response.body();
+  const auto& topics = resolved_body["data"]["resolved_topics"];
+  EXPECT_TRUE(
+    resolved_topic_string_field_is(topics, "/regex/one", "message_type", "std_msgs/String")
+  );
+  EXPECT_TRUE(
+    resolved_topic_string_field_is(topics, "/regex/two", "message_type", "std_msgs/String")
+  );
+  EXPECT_TRUE(resolved_topic_string_field_is(topics, "/regex/one", "source", "regex"));
+  EXPECT_TRUE(resolved_topic_string_field_is(topics, "/regex/two", "source", "regex"));
+  EXPECT_TRUE(resolved_topic_required_is(topics, "/regex/one", true));
+  EXPECT_TRUE(resolved_topic_required_is(topics, "/regex/two", true));
+  EXPECT_FALSE(resolved_topics_contains(topics, "/regex/image"));
+
+  recorder.stop_http_server();
+}
+
+TEST_F(AxonRecorderIntegrationTest, RequiredRegexEmptyMatchFailsConfig) {
+#ifndef AXON_RECORDER_MOCK_MIDDLEWARE_PATH
+  GTEST_SKIP() << "CMake-built mock middleware plugin path is not available";
+#endif
+
+  AxonRecorder recorder;
+  config_.subscriptions.clear();
+
+  SubscriptionConfig regex_sub;
+  regex_sub.topic_regex = "^/missing/.*";
+  regex_sub.required = true;
+  config_.subscriptions.push_back(regex_sub);
+
+  ASSERT_TRUE(recorder.initialize(config_)) << recorder.get_last_error();
+
+  const uint16_t port = find_free_port_pair();
+  ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port)) << recorder.get_last_error();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  auto config_response = send_http_request(
+    port,
+    http::verb::post,
+    "/rpc/config",
+    {{"task_config", {{"task_id", "missing_regex_task"}, {"device_id", "robot_01"}}}}
+  );
+  ASSERT_EQ(config_response.result(), http::status::ok);
+  const auto config_body = parse_response_json(config_response);
+  EXPECT_FALSE(config_body.value("success", true)) << config_response.body();
+  EXPECT_NE(
+    config_body.value("message", std::string{}).find("Required topic_regex '^/missing/.*'"),
+    std::string::npos
+  );
+  EXPECT_EQ("idle", config_body["data"].value("state", std::string{}));
+
+  recorder.stop_http_server();
+}
+
 // ============================================================================
 // Error Handling Tests
 // ============================================================================
@@ -460,6 +880,118 @@ TEST_F(AxonRecorderIntegrationTest, HttpServerLifecycle) {
   // Stop HTTP server
   recorder.stop_http_server();
   EXPECT_FALSE(recorder.is_http_server_running());
+}
+
+TEST_F(AxonRecorderIntegrationTest, HttpServerGeneratesAndReusesAuthTokenFile) {
+  const auto token_path = test_dir_ / "secrets" / "recorder_http.token";
+  config_.plugin_path = "";
+  config_.http_server.auth_token.clear();
+  config_.http_server.auth_token_file = token_path.string();
+
+  std::string first_token;
+  {
+    AxonRecorder recorder;
+    ASSERT_TRUE(recorder.initialize(config_));
+
+    const uint16_t port = find_free_port_pair();
+    ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port)) << recorder.get_last_error();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    ASSERT_TRUE(std::filesystem::exists(token_path));
+
+    std::string error;
+    ASSERT_TRUE(read_auth_token_file(token_path.string(), &first_token, &error)) << error;
+    ASSERT_FALSE(first_token.empty());
+
+    auto response = send_http_request(port, http::verb::get, "/rpc/state");
+    EXPECT_EQ(response.result(), http::status::unauthorized);
+
+    response = send_http_request(
+      port,
+      http::verb::get,
+      "/rpc/state",
+      nlohmann::json(),
+      {{"Authorization", "Bearer " + first_token}}
+    );
+    EXPECT_EQ(response.result(), http::status::ok);
+    const auto body = parse_response_json(response);
+    EXPECT_TRUE(body.value("success", false));
+
+    recorder.stop_http_server();
+  }
+
+  {
+    AxonRecorder recorder;
+    ASSERT_TRUE(recorder.initialize(config_));
+
+    const uint16_t port = find_free_port_pair();
+    ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port)) << recorder.get_last_error();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    std::string second_token;
+    std::string error;
+    ASSERT_TRUE(read_auth_token_file(token_path.string(), &second_token, &error)) << error;
+    EXPECT_EQ(second_token, first_token);
+
+    auto response = send_http_request(
+      port,
+      http::verb::get,
+      "/rpc/state",
+      nlohmann::json(),
+      {{"Authorization", "Bearer " + second_token}}
+    );
+    EXPECT_EQ(response.result(), http::status::ok);
+
+    recorder.stop_http_server();
+  }
+}
+
+TEST_F(AxonRecorderIntegrationTest, HttpRpcConfigHonorsCallbackAllowlist) {
+  AxonRecorder recorder;
+  config_.plugin_path = "";
+  config_.security.callback_allowlist.allowed_hosts = {"keystone.local"};
+  config_.security.callback_allowlist.allowed_path_prefixes = {"/api/axon/callbacks/"};
+
+  ASSERT_TRUE(recorder.initialize(config_));
+
+  const uint16_t port = find_free_port_pair();
+  ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port));
+
+  nlohmann::json allowed_body;
+  allowed_body["task_config"] = {
+    {"task_id", "allowed_callback_task"},
+    {"device_id", "robot_01"},
+    {"topics", {"/test_topic"}},
+    {"start_callback_url", "http://keystone.local/api/axon/callbacks/start"},
+    {"finish_callback_url", "http://keystone.local/api/axon/callbacks/finish"}
+  };
+
+  auto response = send_http_request(port, http::verb::post, "/rpc/config", allowed_body);
+  EXPECT_EQ(response.result(), http::status::ok);
+  auto body = parse_response_json(response);
+  EXPECT_TRUE(body["success"]);
+  EXPECT_EQ(body["data"]["state"], "ready");
+  ASSERT_NE(recorder.get_task_config(), nullptr);
+  EXPECT_EQ(recorder.get_task_config()->task_id, "allowed_callback_task");
+
+  nlohmann::json rejected_body;
+  rejected_body["task_config"] = {
+    {"task_id", "rejected_callback_task"},
+    {"device_id", "robot_01"},
+    {"topics", {"/test_topic"}},
+    {"start_callback_url", "http://evil.local/api/axon/callbacks/start"}
+  };
+
+  response = send_http_request(port, http::verb::post, "/rpc/config", rejected_body);
+  EXPECT_EQ(response.result(), http::status::ok);
+  body = parse_response_json(response);
+  EXPECT_FALSE(body["success"]);
+  EXPECT_NE(
+    body["message"].get<std::string>().find("callback URL host rejected"), std::string::npos
+  );
+  ASSERT_NE(recorder.get_task_config(), nullptr);
+  EXPECT_EQ(recorder.get_task_config()->task_id, "allowed_callback_task");
+
+  recorder.stop_http_server();
 }
 
 TEST_F(AxonRecorderIntegrationTest, MultipleHttpServerStart) {

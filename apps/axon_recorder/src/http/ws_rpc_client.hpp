@@ -193,6 +193,14 @@ private:
   std::string last_logged_time_gap_status_;
 };
 
+bool resolve_ws_client_auth_config(
+  const WsClientConfig& input, WsClientConfig* resolved, std::string* error_message
+);
+
+nlohmann::json build_ws_config_applied_message(
+  const TaskConfig& config, const nlohmann::json& resolved_topics = nlohmann::json()
+);
+
 }  // namespace recorder
 }  // namespace axon
 

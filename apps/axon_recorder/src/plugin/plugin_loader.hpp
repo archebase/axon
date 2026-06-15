@@ -68,6 +68,7 @@ using AxonSubscribeV2Fn =
   AxonStatus (*)(const char*, const char*, const char*, AxonMessageCallbackV2, void*);
 using AxonSessionStopFn = AxonStatus (*)();
 using AxonPublishFn = AxonStatus (*)(const char*, const uint8_t*, size_t, const char*);
+using AxonDiscoverTopicsFn = AxonStatus (*)(char*, size_t, size_t*);
 
 // Plugin vtable structure
 //
@@ -78,6 +79,7 @@ using AxonPublishFn = AxonStatus (*)(const char*, const uint8_t*, size_t, const 
 //   reserved[0] = AxonSubscribeV2Fn (ABI v1.2+; nullptr for older plugins)
 //   reserved[1] = AxonSessionStopFn (ABI v1.3+; stops per-session producers
 //                 without tearing down process-lifetime middleware state)
+//   reserved[2] = AxonDiscoverTopicsFn (ABI v1.4+; writes JSON topic metadata)
 struct AxonPluginVtable {
   AxonInitFn init;
   AxonStartFn start;
@@ -142,6 +144,25 @@ inline AxonSessionStopFn plugin_session_stop(const AxonPluginDescriptor* descrip
     return nullptr;
   }
   return reinterpret_cast<AxonSessionStopFn>(descriptor->vtable->reserved[1]);
+}
+
+/**
+ * Return the plugin's topic discovery function when available. The function
+ * writes a JSON object/array into a caller-owned buffer and reports the required
+ * buffer size, including the terminating NUL byte. Older plugins simply return
+ * nullptr here and keep the manual message_type subscribe path.
+ */
+inline AxonDiscoverTopicsFn plugin_discover_topics(const AxonPluginDescriptor* descriptor) {
+  if (descriptor == nullptr || descriptor->vtable == nullptr) {
+    return nullptr;
+  }
+  if (descriptor->abi_version_major != 1) {
+    return nullptr;
+  }
+  if (descriptor->abi_version_minor < 4) {
+    return nullptr;
+  }
+  return reinterpret_cast<AxonDiscoverTopicsFn>(descriptor->vtable->reserved[2]);
 }
 
 class PluginLoader {

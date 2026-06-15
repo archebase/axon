@@ -27,12 +27,13 @@ namespace recorder {
 
 WebSocketSession::WebSocketSession(
   tcp::socket&& socket, const std::string& client_id, uint32_t ping_interval_ms,
-  uint32_t ping_timeout_ms
+  uint32_t ping_timeout_ms, const LocalRpcAuthConfig& auth_config
 )
     : ws_(std::move(socket))
     , client_id_(client_id)
     , ping_interval_ms_(ping_interval_ms)
     , ping_timeout_ms_(ping_timeout_ms)
+    , auth_config_(auth_config)
     , ping_timer_(ws_.get_executor())
     , writing_(false)
     , closed_(false) {}
@@ -46,8 +47,37 @@ void WebSocketSession::run() {
     res.set(http::field::server, std::string(BOOST_BEAST_VERSION_STRING) + " axon-websocket");
   }));
 
-  // Accept the WebSocket handshake
-  ws_.async_accept([self = shared_from_this()](beast::error_code ec) {
+  http::async_read(
+    ws_.next_layer(),
+    handshake_buffer_,
+    handshake_request_,
+    [self = shared_from_this()](beast::error_code ec, std::size_t bytes) {
+      self->on_handshake_request(ec, bytes);
+    }
+  );
+}
+
+void WebSocketSession::on_handshake_request(
+  beast::error_code ec, std::size_t /*bytes_transferred*/
+) {
+  if (ec) {
+    AXON_LOG_ERROR(
+      "WebSocket handshake request read failed" << axon::logging::kv("client_id", client_id_)
+                                                << axon::logging::kv("error", ec.message())
+    );
+    if (close_handler_) {
+      close_handler_(client_id_);
+    }
+    return;
+  }
+
+  const auto auth_result = check_rpc_auth_headers(handshake_request_.base(), auth_config_);
+  if (!auth_result.authorized) {
+    reject_handshake(auth_result.status_code, auth_result.message);
+    return;
+  }
+
+  ws_.async_accept(handshake_request_, [self = shared_from_this()](beast::error_code ec) {
     self->on_accept(ec);
   });
 }
@@ -58,6 +88,9 @@ void WebSocketSession::on_accept(beast::error_code ec) {
       "WebSocket handshake failed" << axon::logging::kv("client_id", client_id_)
                                    << axon::logging::kv("error", ec.message())
     );
+    if (close_handler_) {
+      close_handler_(client_id_);
+    }
     return;
   }
 
@@ -73,6 +106,32 @@ void WebSocketSession::on_accept(beast::error_code ec) {
 
   // Start reading
   do_read();
+}
+
+void WebSocketSession::reject_handshake(int status_code, const std::string& message) {
+  auto response = std::make_shared<http::response<http::string_body>>(
+    static_cast<http::status>(status_code), handshake_request_.version()
+  );
+  response->set(http::field::server, std::string(BOOST_BEAST_VERSION_STRING) + " axon-websocket");
+  response->set(http::field::content_type, "application/json");
+  if (status_code == 401) {
+    response->set(http::field::www_authenticate, "Bearer");
+  }
+  response->body() = nlohmann::json{{"success", false}, {"message", message}}.dump();
+  response->prepare_payload();
+
+  http::async_write(
+    ws_.next_layer(),
+    *response,
+    [self = shared_from_this(), response](beast::error_code /*ec*/, std::size_t /*bytes*/) {
+      if (self->close_handler_) {
+        self->close_handler_(self->client_id_);
+      }
+      beast::error_code shutdown_ec;
+      beast::get_lowest_layer(self->ws_).socket().shutdown(tcp::socket::shutdown_both, shutdown_ec);
+      beast::get_lowest_layer(self->ws_).socket().close(shutdown_ec);
+    }
+  );
 }
 
 void WebSocketSession::do_read() {

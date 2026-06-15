@@ -16,7 +16,9 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <thread>
+#include <vector>
 
 // ============================================================================
 // ABI Definition (matching plugin_loader.hpp expectations)
@@ -44,10 +46,13 @@ using AxonInitFn = AxonStatus (*)(const char*);
 using AxonStartFn = AxonStatus (*)();
 using AxonStopFn = AxonStatus (*)();
 using AxonSubscribeFn = AxonStatus (*)(
-  const char* topic, const char* type, AxonMessageCallback callback, void* user_data
+  const char* topic, const char* type, const char* options_json, AxonMessageCallback callback,
+  void* user_data
 );
 using AxonPublishFn =
   AxonStatus (*)(const char* topic, const uint8_t* data, size_t size, const char* type);
+using AxonDiscoverTopicsFn =
+  AxonStatus (*)(char* buffer, size_t buffer_size, size_t* required_size);
 
 // Plugin vtable structure
 struct AxonPluginVtable {
@@ -152,8 +157,10 @@ AxonStatus axon_stop() {
 }
 
 AxonStatus axon_subscribe(
-  const char* topic, const char* type, AxonMessageCallback callback, void* user_data
+  const char* topic, const char* type, const char* options_json, AxonMessageCallback callback,
+  void* user_data
 ) {
+  (void)options_json;
   std::cout << "[MockMiddleware] Subscribed to " << topic << " (" << type << ")" << std::endl;
   g_state.message_callback = callback;
   g_state.user_data = user_data;
@@ -169,6 +176,20 @@ AxonStatus axon_publish(const char* topic, const uint8_t* data, size_t size, con
   return AXON_SUCCESS;
 }
 
+AxonStatus axon_discover_topics(char* buffer, size_t buffer_size, size_t* required_size) {
+  const std::string body =
+    R"({"topics":[{"topic":"/test/topic3","message_type":"std_msgs/String"},{"topic":"/test/discovered_image","message_type":"sensor_msgs/msg/Image"},{"topic":"/regex/one","message_type":"std_msgs/String"},{"topic":"/regex/two","message_type":"std_msgs/String"},{"topic":"/regex/image","message_type":"sensor_msgs/msg/Image"}]})";
+  const size_t required = body.size() + 1;
+  if (required_size != nullptr) {
+    *required_size = required;
+  }
+  if (buffer == nullptr || buffer_size < required) {
+    return AXON_ERROR_INVALID_ARGUMENT;
+  }
+  std::memcpy(buffer, body.c_str(), required);
+  return AXON_SUCCESS;
+}
+
 // Plugin descriptor
 static AxonPluginVtable g_vtable = {
   axon_init,
@@ -176,11 +197,12 @@ static AxonPluginVtable g_vtable = {
   axon_stop,
   axon_subscribe,
   axon_publish,
+  {nullptr, nullptr, reinterpret_cast<void*>(&axon_discover_topics)},
 };
 
 static AxonPluginDescriptor g_descriptor = {
   1,                  // abi_version_major
-  0,                  // abi_version_minor
+  4,                  // abi_version_minor
   "mock_middleware",  // middleware_name
   "1.0.0",            // middleware_version
   "1.0.0",            // plugin_version

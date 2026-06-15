@@ -2,11 +2,16 @@
 //
 // SPDX-License-Identifier: MulanPSL-2.0
 
+#include <boost/beast/http.hpp>
 #include <gtest/gtest.h>
 
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <optional>
 #include <thread>
 
 #include "../../src/core/recorder.hpp"
@@ -17,11 +22,317 @@ using namespace axon::recorder;
 
 namespace {
 
+namespace fs = std::filesystem;
+namespace http = boost::beast::http;
+namespace websocket = boost::beast::websocket;
+
 int64_t now_epoch_ms_for_test() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
            std::chrono::system_clock::now().time_since_epoch()
   )
     .count();
+}
+
+fs::path make_temp_dir_for_test(const std::string& prefix) {
+  auto path =
+    fs::temp_directory_path() /
+    (prefix + "_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  fs::create_directories(path);
+  return path;
+}
+
+void write_text_file(const fs::path& path, const std::string& content) {
+  std::ofstream output(path);
+  output << content;
+}
+
+struct CapturedHandshake {
+  std::string authorization;
+  std::string host;
+  std::string target;
+};
+
+class HandshakeCaptureServer {
+public:
+  HandshakeCaptureServer()
+      : acceptor_(ioc_)
+      , future_(promise_.get_future()) {
+    boost::system::error_code ec;
+    const auto address = net::ip::make_address("127.0.0.1");
+    tcp::endpoint endpoint(address, 0);
+    acceptor_.open(endpoint.protocol(), ec);
+    if (ec) {
+      throw std::runtime_error("failed to open test acceptor: " + ec.message());
+    }
+    acceptor_.set_option(net::socket_base::reuse_address(true), ec);
+    acceptor_.bind(endpoint, ec);
+    if (ec) {
+      throw std::runtime_error("failed to bind test acceptor: " + ec.message());
+    }
+    acceptor_.listen(net::socket_base::max_listen_connections, ec);
+    if (ec) {
+      throw std::runtime_error("failed to listen on test acceptor: " + ec.message());
+    }
+    port_ = acceptor_.local_endpoint().port();
+  }
+
+  ~HandshakeCaptureServer() {
+    stop();
+    join();
+  }
+
+  HandshakeCaptureServer(const HandshakeCaptureServer&) = delete;
+  HandshakeCaptureServer& operator=(const HandshakeCaptureServer&) = delete;
+
+  uint16_t port() const {
+    return port_;
+  }
+
+  void start() {
+    thread_ = std::thread([this]() {
+      run();
+    });
+  }
+
+  std::optional<CapturedHandshake> wait_for_handshake(std::chrono::milliseconds timeout) {
+    if (future_.wait_for(timeout) != std::future_status::ready) {
+      return std::nullopt;
+    }
+    try {
+      return future_.get();
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
+  void stop() {
+    boost::system::error_code ec;
+    acceptor_.close(ec);
+    poke();
+  }
+
+  void join() {
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+private:
+  void run() {
+    try {
+      tcp::socket socket(ioc_);
+      acceptor_.accept(socket);
+
+      beast::flat_buffer buffer;
+      http::request<http::string_body> request;
+      http::read(socket, buffer, request);
+
+      CapturedHandshake captured;
+      captured.authorization = std::string(request[http::field::authorization]);
+      captured.host = std::string(request[http::field::host]);
+      captured.target = std::string(request.target().data(), request.target().size());
+
+      websocket::stream<tcp::socket> ws(std::move(socket));
+      ws.accept(request);
+      promise_.set_value(std::move(captured));
+
+      boost::system::error_code close_ec;
+      ws.close(websocket::close_code::normal, close_ec);
+    } catch (...) {
+      try {
+        promise_.set_exception(std::current_exception());
+      } catch (...) {
+      }
+    }
+  }
+
+  void poke() {
+    boost::system::error_code ec;
+    tcp::socket socket(ioc_);
+    socket.connect({net::ip::make_address("127.0.0.1"), port_}, ec);
+  }
+
+  net::io_context ioc_;
+  tcp::acceptor acceptor_;
+  uint16_t port_{0};
+  std::promise<CapturedHandshake> promise_;
+  std::future<CapturedHandshake> future_;
+  std::thread thread_;
+};
+
+class RejectingHandshakeServer {
+public:
+  explicit RejectingHandshakeServer(http::status status = http::status::forbidden)
+      : status_(status)
+      , acceptor_(ioc_)
+      , future_(promise_.get_future()) {
+    boost::system::error_code ec;
+    const auto address = net::ip::make_address("127.0.0.1");
+    tcp::endpoint endpoint(address, 0);
+    acceptor_.open(endpoint.protocol(), ec);
+    if (ec) {
+      throw std::runtime_error("failed to open test acceptor: " + ec.message());
+    }
+    acceptor_.set_option(net::socket_base::reuse_address(true), ec);
+    acceptor_.bind(endpoint, ec);
+    if (ec) {
+      throw std::runtime_error("failed to bind test acceptor: " + ec.message());
+    }
+    acceptor_.listen(net::socket_base::max_listen_connections, ec);
+    if (ec) {
+      throw std::runtime_error("failed to listen on test acceptor: " + ec.message());
+    }
+    port_ = acceptor_.local_endpoint().port();
+  }
+
+  ~RejectingHandshakeServer() {
+    stop();
+    join();
+  }
+
+  RejectingHandshakeServer(const RejectingHandshakeServer&) = delete;
+  RejectingHandshakeServer& operator=(const RejectingHandshakeServer&) = delete;
+
+  uint16_t port() const {
+    return port_;
+  }
+
+  void start() {
+    thread_ = std::thread([this]() {
+      run();
+    });
+  }
+
+  std::optional<CapturedHandshake> wait_for_handshake(std::chrono::milliseconds timeout) {
+    if (future_.wait_for(timeout) != std::future_status::ready) {
+      return std::nullopt;
+    }
+    try {
+      return future_.get();
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
+  void stop() {
+    boost::system::error_code ec;
+    acceptor_.close(ec);
+    poke();
+  }
+
+  void join() {
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+private:
+  void run() {
+    try {
+      tcp::socket socket(ioc_);
+      acceptor_.accept(socket);
+
+      beast::flat_buffer buffer;
+      http::request<http::string_body> request;
+      http::read(socket, buffer, request);
+
+      CapturedHandshake captured;
+      captured.authorization = std::string(request[http::field::authorization]);
+      captured.host = std::string(request[http::field::host]);
+      captured.target = std::string(request.target().data(), request.target().size());
+
+      http::response<http::string_body> response{status_, request.version()};
+      response.set(http::field::server, "test_ws_rpc_client");
+      response.set(http::field::content_type, "text/plain");
+      response.body() = "invalid RPC credentials";
+      response.prepare_payload();
+      http::write(socket, response);
+      promise_.set_value(std::move(captured));
+    } catch (...) {
+      try {
+        promise_.set_exception(std::current_exception());
+      } catch (...) {
+      }
+    }
+  }
+
+  void poke() {
+    boost::system::error_code ec;
+    tcp::socket socket(ioc_);
+    socket.connect({net::ip::make_address("127.0.0.1"), port_}, ec);
+  }
+
+  http::status status_;
+  net::io_context ioc_;
+  tcp::acceptor acceptor_;
+  uint16_t port_{0};
+  std::promise<CapturedHandshake> promise_;
+  std::future<CapturedHandshake> future_;
+  std::thread thread_;
+};
+
+std::optional<CapturedHandshake> capture_ws_client_handshake(WsClientConfig config) {
+  HandshakeCaptureServer server;
+  config.url = "ws://127.0.0.1:" + std::to_string(server.port()) + "/rpc";
+  config.reconnect_initial_delay_ms = 5000;
+  config.reconnect_max_delay_ms = 5000;
+  config.ping_interval_ms = 60000;
+
+  net::io_context ioc;
+  WsRpcClient client(ioc, config);
+
+  server.start();
+  client.start();
+
+  std::thread io_thread([&ioc]() {
+    ioc.run();
+  });
+
+  auto captured = server.wait_for_handshake(std::chrono::seconds(3));
+
+  client.stop();
+  ioc.stop();
+  if (io_thread.joinable()) {
+    io_thread.join();
+  }
+  server.stop();
+  server.join();
+  return captured;
+}
+
+std::optional<CapturedHandshake> capture_rejected_ws_client_handshake(
+  WsClientConfig config, bool* connected_after_rejection
+) {
+  RejectingHandshakeServer server;
+  config.url = "ws://127.0.0.1:" + std::to_string(server.port()) + "/rpc";
+  config.reconnect_initial_delay_ms = 5000;
+  config.reconnect_max_delay_ms = 5000;
+  config.ping_interval_ms = 60000;
+
+  net::io_context ioc;
+  WsRpcClient client(ioc, config);
+
+  server.start();
+  client.start();
+
+  std::thread io_thread([&ioc]() {
+    ioc.run();
+  });
+
+  auto captured = server.wait_for_handshake(std::chrono::seconds(3));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  if (connected_after_rejection != nullptr) {
+    *connected_after_rejection = client.is_connected();
+  }
+
+  client.stop();
+  ioc.stop();
+  if (io_thread.joinable()) {
+    io_thread.join();
+  }
+  server.stop();
+  server.join();
+  return captured;
 }
 
 }  // namespace
@@ -113,6 +424,46 @@ TEST_F(WsRpcClientTest, RpcResponseMessage) {
   EXPECT_EQ(j["data"]["task_id"], "task_456");
 }
 
+TEST_F(WsRpcClientTest, ConfigAppliedMessageIncludesResolvedTopics) {
+  TaskConfig config;
+  config.task_id = "task_regex_1";
+  config.device_id = "robot_01";
+  config.scene = "warehouse";
+  config.topics = {"/regex/one", "/static/odom"};
+  RosQosConfig qos;
+  qos.depth = 32;
+  config.topic_qos.push_back({"/regex/one", qos});
+
+  nlohmann::json resolved_topics = nlohmann::json::array(
+    {{{"topic", "/regex/one"},
+      {"message_type", "std_msgs/String"},
+      {"source", "regex"},
+      {"required", true}},
+     {{"topic", "/static/odom"},
+      {"message_type", "nav_msgs/Odometry"},
+      {"source", "static"},
+      {"required", false}}}
+  );
+
+  const auto msg = build_ws_config_applied_message(config, resolved_topics);
+
+  EXPECT_EQ(msg["type"], "config_applied");
+  ASSERT_TRUE(msg.contains("timestamp"));
+  const auto& data = msg["data"];
+  EXPECT_EQ(data["task_id"], "task_regex_1");
+  EXPECT_EQ(data["device_id"], "robot_01");
+  EXPECT_EQ(data["topics"].size(), 2U);
+  ASSERT_TRUE(data.contains("topic_qos"));
+  EXPECT_EQ(data["topic_qos"][0]["name"], "/regex/one");
+  EXPECT_EQ(data["topic_qos"][0]["qos"]["depth"], 32);
+  ASSERT_TRUE(data.contains("resolved_topics"));
+  EXPECT_EQ(data["resolved_topic_count"], 2U);
+  EXPECT_EQ(data["resolved_topics"][0]["topic"], "/regex/one");
+  EXPECT_EQ(data["resolved_topics"][0]["message_type"], "std_msgs/String");
+  EXPECT_EQ(data["resolved_topics"][0]["source"], "regex");
+  EXPECT_TRUE(data["resolved_topics"][0]["required"]);
+}
+
 // Test: WsRpcClient failed RPC response format
 TEST_F(WsRpcClientTest, FailedRpcResponse) {
   RpcResponse response;
@@ -154,6 +505,7 @@ TEST_F(WsRpcClientTest, ConfigDefaults) {
 
   EXPECT_TRUE(config.url.empty());
   EXPECT_TRUE(config.auth_token.empty());
+  EXPECT_TRUE(config.auth_token_file.empty());
   EXPECT_EQ(config.reconnect_initial_delay_ms, 1000);
   EXPECT_DOUBLE_EQ(config.reconnect_backoff_multiplier, 2.0);
   EXPECT_EQ(config.reconnect_max_delay_ms, 60000);
@@ -165,6 +517,102 @@ TEST_F(WsRpcClientTest, ConfigDefaults) {
   EXPECT_EQ(config.time_gap_critical_threshold_ms, 5000);
   EXPECT_EQ(config.time_gap_max_round_trip_ms, 2000);
   EXPECT_EQ(config.time_gap_stale_after_ms, 60000);
+}
+
+TEST_F(WsRpcClientTest, ResolveAuthTokenFileTrimsAndOverridesInlineToken) {
+  const auto root = make_temp_dir_for_test("axon_ws_token");
+  const auto token_path = root / "ws_client.token";
+  write_text_file(token_path, "\n file-token \r\n");
+
+  WsClientConfig config = test_config_;
+  config.auth_token = "inline-token";
+  config.auth_token_file = token_path.string();
+
+  WsClientConfig resolved;
+  std::string error;
+  EXPECT_TRUE(resolve_ws_client_auth_config(config, &resolved, &error));
+  EXPECT_TRUE(error.empty());
+  EXPECT_EQ(resolved.auth_token, "file-token");
+  EXPECT_EQ(resolved.auth_token_file, token_path.string());
+  fs::remove_all(root);
+}
+
+TEST_F(WsRpcClientTest, TokenFileTakesPrecedenceOverInlineToken) {
+  const auto root = make_temp_dir_for_test("axon_ws_empty_token");
+  const auto token_path = root / "empty.token";
+  write_text_file(token_path, "\n\t ");
+
+  WsClientConfig config = test_config_;
+  config.auth_token = "inline-token";
+  config.auth_token_file = token_path.string();
+
+  WsClientConfig resolved;
+  std::string error;
+  EXPECT_FALSE(resolve_ws_client_auth_config(config, &resolved, &error));
+  EXPECT_NE(error.find("WebSocket auth token file is empty"), std::string::npos);
+  fs::remove_all(root);
+}
+
+TEST_F(WsRpcClientTest, MissingAuthTokenFileFailsBeforeConnecting) {
+  const auto root = make_temp_dir_for_test("axon_ws_missing_token");
+  WsClientConfig config = test_config_;
+  config.auth_token_file = (root / "missing.token").string();
+
+  WsClientConfig resolved;
+  std::string error;
+  EXPECT_FALSE(resolve_ws_client_auth_config(config, &resolved, &error));
+  EXPECT_NE(error.find("WebSocket auth token file does not exist"), std::string::npos);
+  fs::remove_all(root);
+}
+
+TEST_F(WsRpcClientTest, AuthTokenFileIsSentAsBearerHandshakeHeader) {
+  const auto root = make_temp_dir_for_test("axon_ws_handshake_token");
+  const auto token_path = root / "ws_client.token";
+  write_text_file(token_path, "\n file-token \r\n");
+
+  WsClientConfig config = test_config_;
+  config.auth_token = "inline-token";
+  config.auth_token_file = token_path.string();
+
+  WsClientConfig resolved;
+  std::string error;
+  ASSERT_TRUE(resolve_ws_client_auth_config(config, &resolved, &error)) << error;
+
+  const auto captured = capture_ws_client_handshake(resolved);
+  ASSERT_TRUE(captured.has_value());
+  EXPECT_EQ(captured->authorization, "Bearer file-token");
+  EXPECT_EQ(captured->target, "/rpc");
+
+  fs::remove_all(root);
+}
+
+TEST_F(WsRpcClientTest, EmptyAuthConfigOmitsHandshakeAuthorizationHeader) {
+  WsClientConfig config = test_config_;
+  config.auth_token.clear();
+  config.auth_token_file.clear();
+
+  WsClientConfig resolved;
+  std::string error;
+  ASSERT_TRUE(resolve_ws_client_auth_config(config, &resolved, &error)) << error;
+
+  const auto captured = capture_ws_client_handshake(resolved);
+  ASSERT_TRUE(captured.has_value());
+  EXPECT_TRUE(captured->authorization.empty());
+  EXPECT_EQ(captured->target, "/rpc");
+}
+
+TEST_F(WsRpcClientTest, RejectedAuthHandshakeKeepsClientDisconnected) {
+  WsClientConfig config = test_config_;
+  config.auth_token = "rejected-token";
+  config.auth_token_file.clear();
+
+  bool connected_after_rejection = true;
+  const auto captured = capture_rejected_ws_client_handshake(config, &connected_after_rejection);
+
+  ASSERT_TRUE(captured.has_value());
+  EXPECT_EQ(captured->authorization, "Bearer rejected-token");
+  EXPECT_EQ(captured->target, "/rpc");
+  EXPECT_FALSE(connected_after_rejection);
 }
 
 TEST_F(WsRpcClientTest, TimeGapReportsNormalWarningCriticalAndUnreliable) {

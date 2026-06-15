@@ -309,6 +309,27 @@ static int32_t axon_session_stop(void) {
   return static_cast<int32_t>(AXON_SUCCESS);
 }
 
+// ABI v1.4: discover visible ROS2 topics and message types as JSON.
+static int32_t axon_discover_topics(char* buffer, size_t buffer_size, size_t* required_size) {
+  std::lock_guard<std::mutex> lock(g_plugin_mutex);
+
+  if (!g_plugin) {
+    return static_cast<int32_t>(AXON_ERROR_NOT_INITIALIZED);
+  }
+
+  const std::string body = g_plugin->discover_topics_json();
+  const size_t required = body.size() + 1;
+  if (required_size != nullptr) {
+    *required_size = required;
+  }
+  if (buffer == nullptr || buffer_size < required) {
+    return static_cast<int32_t>(AXON_ERROR_INVALID_ARGUMENT);
+  }
+
+  std::memcpy(buffer, body.c_str(), required);
+  return static_cast<int32_t>(AXON_SUCCESS);
+}
+
 // Subscribe to a topic with callback and optional options (JSON string, can be nullptr)
 static int32_t axon_subscribe(
   const char* topic_name, const char* message_type, const char* options_json,
@@ -497,8 +518,9 @@ static int32_t axon_publish(
 // v1.1: subscribe(options_json, ...) signature change.
 // v1.2: zero-copy AxonSubscribeV2Fn exposed via vtable.reserved[0].
 // v1.3: AxonSessionStopFn exposed via vtable.reserved[1].
+// v1.4: AxonDiscoverTopicsFn exposed via vtable.reserved[2].
 #define AXON_ABI_VERSION_MAJOR 1
-#define AXON_ABI_VERSION_MINOR 3
+#define AXON_ABI_VERSION_MINOR 4
 
 // Plugin vtable structure (matching loader's expectation)
 struct AxonPluginVtable {
@@ -523,7 +545,8 @@ struct AxonPluginDescriptor {
 
 // Static vtable.
 // reserved[0] carries AxonSubscribeV2Fn (ABI v1.2 zero-copy) and reserved[1]
-// carries AxonSessionStopFn (ABI v1.3 per-session stop). The recorder probes
+// carries AxonSessionStopFn (ABI v1.3 per-session stop). reserved[2] carries
+// AxonDiscoverTopicsFn (ABI v1.4 topic/type discovery). The recorder probes
 // these slots by ABI minor before using them.
 static AxonPluginVtable ros2_vtable = {
   axon_init,
@@ -533,7 +556,7 @@ static AxonPluginVtable ros2_vtable = {
   axon_publish,
   {reinterpret_cast<void*>(&axon_subscribe_v2),
    reinterpret_cast<void*>(&axon_session_stop),
-   nullptr,
+   reinterpret_cast<void*>(&axon_discover_topics),
    nullptr,
    nullptr,
    nullptr,

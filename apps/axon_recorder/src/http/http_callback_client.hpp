@@ -6,9 +6,11 @@
 #define AXON_RECORDER_HTTP_CALLBACK_CLIENT_HPP
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +44,17 @@ struct CallbackMetadata {
 };
 
 /**
+ * Writer health summary emitted with the finish callback.
+ */
+struct CallbackWriterHealth {
+  std::string state = "normal";
+  std::string writer_stall_state = "normal";
+  bool writer_stall_suspected = false;
+  uint64_t writer_partial_failures = 0;
+  uint64_t writer_queue_overflows = 0;
+};
+
+/**
  * Payload for the finish recording callback.
  */
 struct FinishCallbackPayload {
@@ -59,7 +72,8 @@ struct FinishCallbackPayload {
   bool sidecar_generated = false;
   std::vector<std::string> topics;
   CallbackMetadata metadata;  // Task metadata summary
-  std::string error;          // Empty if no error
+  CallbackWriterHealth writer_health;
+  std::string error;  // Empty if no error
 
   std::string to_json() const;
 };
@@ -153,6 +167,11 @@ public:
   );
 
   /**
+   * Block until fire-and-forget callback threads launched by this client finish.
+   */
+  void wait_for_async_callbacks();
+
+  /**
    * Generate ISO8601 timestamp string for the current time.
    */
   static std::string get_iso8601_timestamp();
@@ -177,7 +196,13 @@ private:
     const std::string& url, std::string& host, std::string& port, std::string& path, bool& use_ssl
   );
 
+  void begin_async_callback();
+  void finish_async_callback();
+
   Config config_;
+  std::mutex async_mutex_;
+  std::condition_variable async_cv_;
+  size_t active_async_callbacks_ = 0;
 };
 
 }  // namespace recorder

@@ -247,17 +247,18 @@ TEST_F(Ros2PluginTest, SessionStopPreservesInitialization) {
 }
 
 /**
- * @brief Test exported descriptor advertises ABI v1.3 capability slots
+ * @brief Test exported descriptor advertises ABI v1.4 capability slots
  */
-TEST(Ros2PluginExportTest, DescriptorAdvertisesAbi13) {
+TEST(Ros2PluginExportTest, DescriptorAdvertisesAbi14) {
   const auto* descriptor = axon_get_plugin_descriptor();
 
   ASSERT_NE(descriptor, nullptr);
   ASSERT_NE(descriptor->vtable, nullptr);
   EXPECT_EQ(descriptor->abi_version_major, 1U);
-  EXPECT_EQ(descriptor->abi_version_minor, 3U);
+  EXPECT_EQ(descriptor->abi_version_minor, 4U);
   EXPECT_NE(descriptor->vtable->reserved[0], nullptr);
   EXPECT_NE(descriptor->vtable->reserved[1], nullptr);
+  EXPECT_NE(descriptor->vtable->reserved[2], nullptr);
 }
 
 TEST(Ros2PluginExportTest, AppliesQosDepthFromOptionsJson) {

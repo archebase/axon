@@ -130,6 +130,28 @@ function(add_axon_test test_name)
     add_test(NAME ${test_name} COMMAND ${test_name})
 endfunction()
 
+function(add_axon_benchmark bench_name)
+    cmake_parse_arguments(ARG "" "" "SOURCES" ${ARGN})
+
+    add_executable(${bench_name} ${ARG_SOURCES})
+    target_include_directories(${bench_name} PRIVATE ${TEST_INCLUDE_DIRS})
+    target_link_libraries(
+        ${bench_name}
+        axon_mcap
+        axon_logging
+        axon_memory
+        pthread
+    )
+    target_compile_features(${bench_name} PRIVATE cxx_std_17)
+endfunction()
+
+# Manual benchmark targets. These are intentionally build-only and not added to
+# CTest because local throughput numbers are host and storage dependent.
+add_axon_benchmark(bench_recorder_writer_throughput
+    SOURCES bench/bench_writer_throughput.cpp
+            ../src/core/worker_thread_pool.cpp
+)
+
 # =============================================================================
 # Unit Tests
 # =============================================================================
@@ -185,6 +207,11 @@ add_axon_test(test_worker_thread_pool
 )
 target_link_libraries(test_worker_thread_pool axon_mcap pthread)
 
+# test_writer_observability.cpp - Writer stall and queue pressure status helpers
+add_axon_test(test_writer_observability
+    SOURCES unit/test_writer_observability.cpp
+)
+
 # test_plugin_loader.cpp - Test the plugin loader ABI
 add_axon_test(test_plugin_loader
     SOURCES unit/test_plugin_loader_thread_safety.cpp
@@ -218,6 +245,33 @@ add_axon_test(test_rpc_handlers
             ../src/http/rpc_handlers.cpp
 )
 target_link_libraries(test_rpc_handlers yaml-cpp)
+
+# test_rpc_auth.cpp - Shared local RPC auth helpers
+add_axon_test(test_rpc_auth
+    SOURCES unit/test_rpc_auth.cpp
+)
+
+# test_callback_allowlist.cpp - Callback URL allowlist policy
+add_axon_test(test_callback_allowlist
+    SOURCES unit/test_callback_allowlist.cpp
+)
+
+# test_http_server_auth.cpp - Local HTTP RPC auth checks
+add_axon_test(test_http_server_auth
+    SOURCES unit/test_http_server_auth.cpp
+            ../src/http/http_server.cpp
+            ../src/http/websocket_server.cpp
+            ../src/http/websocket_session.cpp
+            ../src/http/event_broadcaster.cpp
+            ../src/http/websocket_rpc_handler.cpp
+            ../src/http/rpc_handlers.cpp
+)
+target_link_libraries(
+    test_http_server_auth
+    OpenSSL::Crypto
+    OpenSSL::SSL
+    pthread
+)
 
 # test_schema_resolver.cpp - Schema definition resolver tests
 add_axon_test(test_schema_resolver
@@ -265,6 +319,12 @@ target_link_libraries(
 
 if(AXON_BUILD_INTEGRATION_TESTS)
     message(STATUS "Configuring integration tests...")
+
+    add_library(
+        axon_recorder_test_mock_middleware SHARED
+        e2e/mock_middleware.cpp
+    )
+    target_compile_features(axon_recorder_test_mock_middleware PRIVATE cxx_std_17)
 
     # test_http_callback_client.cpp
     add_axon_test(test_http_callback_client
@@ -360,6 +420,15 @@ if(AXON_BUILD_INTEGRATION_TESTS)
         OpenSSL::SSL
         pthread
         ${CMAKE_DL_LIBS}
+    )
+    add_dependencies(
+        test_recorder_integration
+        axon_recorder_test_mock_middleware
+    )
+    target_compile_definitions(
+        test_recorder_integration
+        PRIVATE
+            "AXON_RECORDER_MOCK_MIDDLEWARE_PATH=\"$<TARGET_FILE:axon_recorder_test_mock_middleware>\""
     )
 
     # Add integration test label

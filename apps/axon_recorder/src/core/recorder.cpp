@@ -16,10 +16,12 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <regex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "../config/callback_allowlist.hpp"
 #include "../config/config_parser.hpp"
 #include "../http/rpc_handlers.hpp"
 #include "../http/ws_rpc_client.hpp"
@@ -33,6 +35,7 @@
 #include "latency_monitor.hpp"
 #include "mcap_writer_wrapper.hpp"
 #include "schema_resolver.hpp"
+#include "writer_observability.hpp"
 
 namespace axon {
 namespace recorder {
@@ -41,6 +44,135 @@ namespace {
 
 /// Middleware name advertised by the UDP JSON plugin shared library.
 constexpr const char* kUdpMiddlewareName = "UDP";
+
+void add_unique_string(std::vector<std::string>& values, const std::string& value) {
+  if (!value.empty() && std::find(values.begin(), values.end(), value) == values.end()) {
+    values.push_back(value);
+  }
+}
+
+DiscoveredTopicInfo& ensure_discovered_topic(
+  std::vector<DiscoveredTopicInfo>& topics, const std::string& topic
+) {
+  auto it = std::find_if(topics.begin(), topics.end(), [&](const DiscoveredTopicInfo& candidate) {
+    return candidate.topic_name == topic;
+  });
+  if (it != topics.end()) {
+    return *it;
+  }
+  topics.push_back({topic, {}});
+  return topics.back();
+}
+
+void add_discovered_topic_type(
+  std::vector<DiscoveredTopicInfo>& topics, const std::string& topic,
+  const std::string& message_type
+) {
+  if (topic.empty() || message_type.empty()) {
+    return;
+  }
+  auto& info = ensure_discovered_topic(topics, topic);
+  add_unique_string(info.message_types, message_type);
+}
+
+void collect_discovered_topic_item(
+  const nlohmann::json& item, std::vector<DiscoveredTopicInfo>& topics
+) {
+  if (!item.is_object()) {
+    return;
+  }
+
+  const std::string item_topic = item.value("topic", item.value("name", std::string{}));
+  if (item_topic.empty()) {
+    return;
+  }
+
+  ensure_discovered_topic(topics, item_topic);
+  if (item.contains("message_type") && item["message_type"].is_string()) {
+    add_discovered_topic_type(topics, item_topic, item["message_type"].get<std::string>());
+  }
+  if (item.contains("type") && item["type"].is_string()) {
+    add_discovered_topic_type(topics, item_topic, item["type"].get<std::string>());
+  }
+  if (item.contains("types") && item["types"].is_array()) {
+    for (const auto& type : item["types"]) {
+      if (type.is_string()) {
+        add_discovered_topic_type(topics, item_topic, type.get<std::string>());
+      }
+    }
+  }
+}
+
+std::vector<DiscoveredTopicInfo> discovered_topics_from_json(const nlohmann::json& root) {
+  std::vector<DiscoveredTopicInfo> topics;
+  if (root.is_array()) {
+    for (const auto& item : root) {
+      collect_discovered_topic_item(item, topics);
+    }
+    return topics;
+  }
+
+  if (root.is_object()) {
+    if (root.contains("topics") && root["topics"].is_array()) {
+      for (const auto& item : root["topics"]) {
+        collect_discovered_topic_item(item, topics);
+      }
+    }
+    if (root.contains("topic_types") && root["topic_types"].is_object()) {
+      for (const auto& [topic, topic_types] : root["topic_types"].items()) {
+        ensure_discovered_topic(topics, topic);
+        if (topic_types.is_string()) {
+          add_discovered_topic_type(topics, topic, topic_types.get<std::string>());
+        } else if (topic_types.is_array()) {
+          for (const auto& type : topic_types) {
+            if (type.is_string()) {
+              add_discovered_topic_type(topics, topic, type.get<std::string>());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return topics;
+}
+
+std::vector<std::string> discovered_message_types_for_topic(
+  const std::vector<DiscoveredTopicInfo>& topics, const std::string& topic
+) {
+  for (const auto& info : topics) {
+    if (info.topic_name == topic) {
+      return info.message_types;
+    }
+  }
+  return {};
+}
+
+bool discovered_types_contain(
+  const std::vector<std::string>& message_types, const std::string& expected
+) {
+  return std::find(message_types.begin(), message_types.end(), expected) != message_types.end();
+}
+
+bool subscription_is_regex(const SubscriptionConfig& subscription) {
+  return !subscription.topic_regex.empty();
+}
+
+std::string subscription_selector_label(const SubscriptionConfig& subscription) {
+  return subscription_is_regex(subscription) ? "topic_regex '" + subscription.topic_regex + "'"
+                                             : "topic '" + subscription.topic_name + "'";
+}
+
+std::string join_strings(const std::vector<std::string>& values, const std::string& delimiter) {
+  std::string joined;
+  for (const auto& value : values) {
+    if (!joined.empty()) {
+      joined += delimiter;
+    }
+    joined += value;
+  }
+  return joined;
+}
 
 // Serialize a BufferPool stats snapshot into the same JSON shape used by
 // /rpc/status. Centralizing this keeps the two get_stats callbacks below in
@@ -95,6 +227,32 @@ nlohmann::json writer_batch_stats_json(const WorkerThreadPool::WriterBatchStatsS
   return j;
 }
 
+WriterObservabilityInput writer_observability_input_from_pool(
+  const std::string& recorder_state, const AxonRecorder::Statistics& stats,
+  const WorkerThreadPool& worker_pool
+) {
+  WriterObservabilityInput input;
+  input.recorder_state = recorder_state;
+  input.duration_sec = stats.duration_sec;
+  input.messages_received = stats.messages_received;
+  input.messages_written = stats.messages_written;
+  input.messages_dropped = stats.messages_dropped;
+  input.writer_batch = worker_pool.get_writer_batch_stats();
+
+  for (const auto& topic_name : worker_pool.get_topics()) {
+    const auto topic_stats = worker_pool.get_topic_stats(topic_name);
+    input.topics.push_back({
+      topic_name,
+      topic_stats.received,
+      topic_stats.written,
+      topic_stats.dropped,
+      topic_stats.queue_depth,
+      topic_stats.queue_capacity,
+    });
+  }
+  return input;
+}
+
 std::string to_lower_ascii(std::string value) {
   std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
@@ -109,6 +267,28 @@ std::string trim_ascii(std::string value) {
   value.erase(value.begin(), std::find_if(value.begin(), value.end(), not_space));
   value.erase(std::find_if(value.rbegin(), value.rend(), not_space).base(), value.end());
   return value;
+}
+
+bool exact_rule_matches(const std::vector<std::string>& rules, const std::string& value) {
+  return std::find(rules.begin(), rules.end(), value) != rules.end();
+}
+
+bool regex_rule_matches(
+  const std::vector<std::string>& rules, const std::string& value, std::string* matched_rule
+) {
+  for (const auto& rule : rules) {
+    try {
+      if (std::regex_match(value, std::regex(rule))) {
+        if (matched_rule != nullptr) {
+          *matched_rule = rule;
+        }
+        return true;
+      }
+    } catch (const std::regex_error&) {
+      // Config validation catches this. Ignore here so runtime status remains best-effort.
+    }
+  }
+  return false;
 }
 
 std::string normalize_qos_policy_token(std::string value) {
@@ -441,7 +621,17 @@ bool AxonRecorder::initialize(const RecorderConfig& config) {
   config_ = config;
   last_session_sidecar_enabled_ = config_.recording.sidecar_json_enabled;
   last_session_sidecar_generation_mode_ = config_.recording.sidecar_generation_mode;
+  last_session_writer_batch_stats_ = WorkerThreadPool::WriterBatchStatsSnapshot{};
+  last_session_writer_health_state_ = "normal";
+  last_session_writer_stall_state_ = "normal";
+  last_session_writer_stall_suspected_ = false;
   last_session_incident_bundle_enabled_ = config_.incident_bundle.enabled;
+
+  std::string required_topic_error;
+  if (!validate_required_topics_allowed_by_policy_locked(&required_topic_error)) {
+    set_error_helper(required_topic_error);
+    return false;
+  }
 
   ::axon::logging::LoggingConfig log_config;
   convert_logging_config(config_.logging, log_config);
@@ -512,6 +702,122 @@ const AxonPluginDescriptor* AxonRecorder::get_ros_plugin_descriptor(std::string*
 
 const AxonPluginDescriptor* AxonRecorder::get_udp_plugin_descriptor() const {
   return plugin_loader_.get_descriptor(kUdpMiddlewareName);
+}
+
+std::optional<std::vector<DiscoveredTopicInfo>> AxonRecorder::discover_topics(
+  std::string* error_msg
+) const {
+  std::string plugin_name;
+  const AxonPluginDescriptor* descriptor = get_ros_plugin_descriptor(&plugin_name);
+  AxonDiscoverTopicsFn discover_topics = plugin_discover_topics(descriptor);
+  if (discover_topics == nullptr) {
+    if (error_msg != nullptr) {
+      *error_msg = "middleware plugin does not support topic discovery";
+    }
+    return std::nullopt;
+  }
+
+  size_t required_size = 0;
+  AxonStatus status = discover_topics(nullptr, 0, &required_size);
+  if (required_size == 0) {
+    if (error_msg != nullptr) {
+      *error_msg = "middleware topic discovery returned an empty response";
+    }
+    return std::nullopt;
+  }
+  if (status != AXON_SUCCESS && status != AXON_ERROR_INVALID_ARGUMENT) {
+    if (error_msg != nullptr) {
+      *error_msg = "middleware topic discovery failed: " + std::string(status_to_string(status));
+    }
+    return std::nullopt;
+  }
+
+  std::vector<char> buffer(required_size, '\0');
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    size_t reported_size = buffer.size();
+    status = discover_topics(buffer.data(), buffer.size(), &reported_size);
+    if (status == AXON_ERROR_INVALID_ARGUMENT && reported_size > buffer.size()) {
+      buffer.assign(reported_size, '\0');
+      continue;
+    }
+    break;
+  }
+
+  if (status != AXON_SUCCESS) {
+    if (error_msg != nullptr) {
+      *error_msg = "middleware topic discovery failed: " + std::string(status_to_string(status));
+    }
+    return std::nullopt;
+  }
+
+  const auto nul = std::find(buffer.begin(), buffer.end(), '\0');
+  const size_t body_size = static_cast<size_t>(std::distance(buffer.begin(), nul));
+  const std::string body(buffer.data(), body_size);
+  if (body.empty()) {
+    if (error_msg != nullptr) {
+      *error_msg = "middleware topic discovery returned an empty response";
+    }
+    return std::nullopt;
+  }
+
+  nlohmann::json discovered;
+  try {
+    discovered = nlohmann::json::parse(body);
+  } catch (const nlohmann::json::exception& e) {
+    if (error_msg != nullptr) {
+      *error_msg = "middleware topic discovery returned invalid JSON: " + std::string(e.what());
+    }
+    return std::nullopt;
+  }
+
+  auto topics = discovered_topics_from_json(discovered);
+  if (error_msg != nullptr) {
+    error_msg->clear();
+  }
+  AXON_LOG_DEBUG(
+    "Discovered middleware topics" << axon::logging::kv("plugin", plugin_name)
+                                   << axon::logging::kv("topics", topics.size())
+  );
+  return topics;
+}
+
+std::optional<std::string> AxonRecorder::discover_topic_message_type(
+  const std::string& topic_name, std::string* error_msg
+) const {
+  std::string discovery_error;
+  auto topics = discover_topics(&discovery_error);
+  if (!topics.has_value()) {
+    if (error_msg != nullptr) {
+      *error_msg = discovery_error;
+    }
+    return std::nullopt;
+  }
+
+  const std::vector<std::string> message_types =
+    discovered_message_types_for_topic(*topics, topic_name);
+  if (message_types.empty()) {
+    if (error_msg != nullptr) {
+      *error_msg = "topic discovery did not find topic '" + topic_name + "'";
+    }
+    return std::nullopt;
+  }
+  if (message_types.size() > 1) {
+    if (error_msg != nullptr) {
+      *error_msg = "topic discovery found multiple message types for '" + topic_name +
+                   "'; provide message_type explicitly";
+    }
+    return std::nullopt;
+  }
+
+  if (error_msg != nullptr) {
+    error_msg->clear();
+  }
+  AXON_LOG_INFO(
+    "Resolved topic message type from middleware discovery"
+    << axon::logging::kv("topic", topic_name)
+    << axon::logging::kv("message_type", message_types.front())
+  );
+  return message_types.front();
 }
 
 bool AxonRecorder::ensure_plugin_loaded() {
@@ -675,6 +981,13 @@ nlohmann::json AxonRecorder::get_metadata_status_json() const {
   j["incident_bundle_error"] = last_session_incident_bundle_error_.empty()
                                  ? nlohmann::json(nullptr)
                                  : nlohmann::json(last_session_incident_bundle_error_);
+  j["writer_health"] = {
+    {"state", last_session_writer_health_state_},
+    {"writer_stall_state", last_session_writer_stall_state_},
+    {"writer_stall_suspected", last_session_writer_stall_suspected_},
+    {"writer_partial_failures", last_session_writer_batch_stats_.partial_failures},
+    {"writer_queue_overflows", last_session_writer_batch_stats_.queue_overflows},
+  };
   return j;
 }
 
@@ -696,6 +1009,9 @@ nlohmann::json AxonRecorder::build_incident_diagnostic_snapshot() const {
   }
   if (worker_pool_) {
     j["writer_batch"] = writer_batch_stats_json(worker_pool_->get_writer_batch_stats());
+    j["writer_health"] = build_writer_observability_json(
+      writer_observability_input_from_pool(get_state_string(), stats, *worker_pool_)
+    );
 
     nlohmann::json topic_counts = nlohmann::json::object();
     for (const auto& topic_name : worker_pool_->get_topics()) {
@@ -1009,6 +1325,10 @@ bool AxonRecorder::start() {
   last_session_sidecar_generated_ = false;
   last_session_sidecar_path_.clear();
   last_session_checksum_.clear();
+  last_session_writer_batch_stats_ = WorkerThreadPool::WriterBatchStatsSnapshot{};
+  last_session_writer_health_state_ = "normal";
+  last_session_writer_stall_state_ = "normal";
+  last_session_writer_stall_suspected_ = false;
   last_session_incident_bundle_enabled_ = config_.incident_bundle.enabled;
   last_session_incident_bundle_created_ = false;
   last_session_incident_bundle_path_.clear();
@@ -1105,18 +1425,27 @@ bool AxonRecorder::start() {
     // inject_config() returns true when disabled or successful, false only on error
   }
 
-  // Set task config if available
+  auto session_subscriptions = build_session_subscriptions();
+  if (!session_subscriptions.has_value()) {
+    state_manager_.transition_to(RecorderState::IDLE, error_msg);
+    recording_session_.reset();
+    return false;
+  }
+  current_session_subscriptions_ = std::move(*session_subscriptions);
+  current_session_subscriptions_initialized_ = true;
+
+  // Set task config after resolving the session topic set so metadata and
+  // callbacks describe the frozen topics that this recording will use.
   if (task_config_.has_value()) {
     recording_session_->set_task_config(task_config_.value());
   }
-
-  current_session_subscriptions_ = build_session_subscriptions();
 
   // Register topics with MCAP and create topic workers
   if (!register_topics()) {
     set_error_helper("Failed to register topics");
     state_manager_.transition_to(RecorderState::IDLE, error_msg);
     current_session_subscriptions_.clear();
+    current_session_subscriptions_initialized_ = false;
     recording_session_.reset();
     return false;
   }
@@ -1126,6 +1455,7 @@ bool AxonRecorder::start() {
     set_error_helper("Failed to setup subscriptions: " + get_last_error());
     state_manager_.transition_to(RecorderState::IDLE, error_msg);
     current_session_subscriptions_.clear();
+    current_session_subscriptions_initialized_ = false;
     recording_session_.reset();
     return false;
   }
@@ -1135,6 +1465,7 @@ bool AxonRecorder::start() {
     set_error_helper("State transition to RECORDING failed: " + error_msg);
     state_manager_.transition_to(RecorderState::IDLE, error_msg);
     current_session_subscriptions_.clear();
+    current_session_subscriptions_initialized_ = false;
     recording_session_.reset();
     return false;
   }
@@ -1159,6 +1490,7 @@ bool AxonRecorder::start() {
       set_error_helper(std::string("Plugin start failed (") + name + "): " + status_to_string(st));
       state_manager_.transition_to(RecorderState::IDLE, error_msg);
       current_session_subscriptions_.clear();
+      current_session_subscriptions_initialized_ = false;
       recording_session_.reset();
       return false;
     }
@@ -1263,6 +1595,23 @@ void AxonRecorder::stop() {
     AXON_LOG_INFO("Remaining queued messages drained" << axon::logging::kv("count", drained));
   }
 
+  if (worker_pool_) {
+    const auto stats = get_statistics();
+    last_session_writer_batch_stats_ = worker_pool_->get_writer_batch_stats();
+    const auto writer_health = build_writer_observability_json(
+      writer_observability_input_from_pool(get_state_string(), stats, *worker_pool_)
+    );
+    last_session_writer_health_state_ = writer_health.value("state", "normal");
+    const auto writer_stall = writer_health.value("writer_stall", nlohmann::json::object());
+    if (writer_stall.is_object()) {
+      last_session_writer_stall_state_ = writer_stall.value("state", "normal");
+      last_session_writer_stall_suspected_ = writer_stall.value("suspected", false);
+    } else {
+      last_session_writer_stall_state_ = "normal";
+      last_session_writer_stall_suspected_ = false;
+    }
+  }
+
   // 4. Close recording session (injects metadata, generates sidecar).
   if (recording_session_) {
     AXON_LOG_INFO("Closing recording session");
@@ -1271,6 +1620,15 @@ void AxonRecorder::stop() {
     const double paused_duration_sec = static_cast<double>(current_pause_offset_ns()) / 1e9;
     last_session_active_duration_sec_ =
       wall_duration_sec > paused_duration_sec ? wall_duration_sec - paused_duration_sec : 0.0;
+
+    WriterHealthSummary writer_health_summary;
+    writer_health_summary.state = last_session_writer_health_state_;
+    writer_health_summary.writer_stall_state = last_session_writer_stall_state_;
+    writer_health_summary.writer_stall_suspected = last_session_writer_stall_suspected_;
+    writer_health_summary.writer_partial_failures =
+      last_session_writer_batch_stats_.partial_failures;
+    writer_health_summary.writer_queue_overflows = last_session_writer_batch_stats_.queue_overflows;
+    recording_session_->set_writer_health_summary(writer_health_summary);
 
     recording_session_->close();
     AXON_LOG_INFO("Recording session closed");
@@ -1289,6 +1647,7 @@ void AxonRecorder::stop() {
     recording_session_.reset();
   }
   current_session_subscriptions_.clear();
+  current_session_subscriptions_initialized_ = false;
 
   // 5. Keep plugins loaded until AxonRecorder destruction.
 
@@ -1405,12 +1764,19 @@ RpcCallbacks AxonRecorder::make_rpc_callbacks() {
       j["topic_message_counts"] = topic_counts;
 
       j["writer_batch"] = writer_batch_stats_json(worker_pool_->get_writer_batch_stats());
+      j["writer_health"] = build_writer_observability_json(
+        writer_observability_input_from_pool(this->get_state_string(), stats, *worker_pool_)
+      );
     }
 
     j["buffer_pool"] = buffer_pool_stats_json();
     j["disk_usage"] = this->get_disk_usage_status_json();
     j["metadata"] = this->get_metadata_status_json();
     j["keystone_time_gap"] = this->get_keystone_time_gap_status_json();
+    j["resolved_topics"] = this->list_resolved_topics_json();
+    j["resolved_topic_policy"] = this->topic_policy_status_json();
+    j["security"]["strict_local_http"] = config_.security.strict_local_http;
+    j["security"]["callback_allowlist_enabled"] = !config_.security.callback_allowlist.empty();
     return j;
   };
 
@@ -1457,6 +1823,14 @@ RpcCallbacks AxonRecorder::make_rpc_callbacks() {
         return false;
       }
 
+      std::string callback_allowlist_error;
+      if (!validate_task_callbacks_against_allowlist(
+            config, config_.security.callback_allowlist, &callback_allowlist_error
+          )) {
+        set_error_helper(callback_allowlist_error);
+        return false;
+      }
+
       auto current_state = this->get_state();
       if (current_state == RecorderState::RECORDING || current_state == RecorderState::PAUSED) {
         set_error_helper(
@@ -1466,7 +1840,9 @@ RpcCallbacks AxonRecorder::make_rpc_callbacks() {
         return false;
       }
 
-      this->set_task_config(config);
+      if (!this->set_task_config(config)) {
+        return false;
+      }
 
       if (http_server_) {
         http_server_->broadcast_config_change(&config);
@@ -1595,6 +1971,13 @@ RpcCallbacks AxonRecorder::make_rpc_callbacks() {
       payload.metadata.subscene = task_config.subscene;
       payload.metadata.skills = task_config.skills;
       payload.metadata.factory = task_config.factory;
+      payload.writer_health.state = last_session_writer_health_state_;
+      payload.writer_health.writer_stall_state = last_session_writer_stall_state_;
+      payload.writer_health.writer_stall_suspected = last_session_writer_stall_suspected_;
+      payload.writer_health.writer_partial_failures =
+        last_session_writer_batch_stats_.partial_failures;
+      payload.writer_health.writer_queue_overflows =
+        last_session_writer_batch_stats_.queue_overflows;
 
       http_callback_client_->post_finish_callback_async(task_config, payload);
     }
@@ -1618,6 +2001,19 @@ RpcCallbacks AxonRecorder::make_rpc_callbacks() {
     return this->clear_task_config();
   };
 
+  callbacks.list_resolved_topics = [this]() -> nlohmann::json {
+    return this->list_resolved_topics_json();
+  };
+
+  callbacks.subscribe_topic = [this](const nlohmann::json& params, nlohmann::json& result) -> bool {
+    return this->subscribe_topic_from_rpc(params, result);
+  };
+
+  callbacks.unsubscribe_topic =
+    [this](const nlohmann::json& params, nlohmann::json& result) -> bool {
+    return this->unsubscribe_topic_from_rpc(params, result);
+  };
+
   callbacks.get_log_levels = [this]() -> nlohmann::json {
     return this->get_log_levels_json();
   };
@@ -1639,7 +2035,20 @@ bool AxonRecorder::start_http_server(const std::string& host, uint16_t port) {
     return false;
   }
 
-  http_server_ = std::make_unique<HttpServer>(host, port);
+  LocalRpcAuthConfig auth_config;
+  std::string error_message;
+  if (!resolve_local_rpc_auth_config(
+        config_.http_server.auth_token,
+        config_.http_server.auth_token_file,
+        &auth_config,
+        &error_message
+      )) {
+    set_error_helper(error_message);
+    return false;
+  }
+
+  http_server_ =
+    std::make_unique<HttpServer>(host, port, auth_config, config_.security.strict_local_http);
 
   HttpServer::Callbacks callbacks = make_rpc_callbacks();
   http_server_->register_callbacks(callbacks);
@@ -1680,6 +2089,8 @@ bool AxonRecorder::clear_task_config() {
   {
     std::lock_guard<std::mutex> lock(recorder_mutex_);
     task_config_.reset();
+    pending_resolved_topics_.clear();
+    pending_resolved_topics_initialized_ = false;
   }
 
   std::string error_msg;
@@ -1978,9 +2389,22 @@ uint64_t AxonRecorder::apply_monotonic_timestamp_for_topic(
   return stamp_ns;
 }
 
-void AxonRecorder::set_task_config(const TaskConfig& config) {
+bool AxonRecorder::set_task_config(const TaskConfig& config) {
   std::lock_guard<std::mutex> lock(recorder_mutex_);
+  const auto previous_task_config = task_config_;
+  const auto previous_pending_topics = pending_resolved_topics_;
+  const bool previous_pending_initialized = pending_resolved_topics_initialized_;
+
   task_config_ = config;
+  std::string error_msg;
+  if (!reset_pending_resolved_topics_locked(config, &error_msg)) {
+    task_config_ = previous_task_config;
+    pending_resolved_topics_ = previous_pending_topics;
+    pending_resolved_topics_initialized_ = previous_pending_initialized;
+    set_error_helper(error_msg);
+    return false;
+  }
+  return true;
 }
 
 const TaskConfig* AxonRecorder::get_task_config() const {
@@ -2316,8 +2740,408 @@ size_t AxonRecorder::latency_batch_message_handler(
   return written;
 }
 
-std::vector<SubscriptionConfig> AxonRecorder::build_session_subscriptions() const {
-  std::vector<SubscriptionConfig> subscriptions = config_.subscriptions;
+const SubscriptionConfig* AxonRecorder::find_config_subscription(
+  const std::string& topic_name
+) const {
+  for (const auto& sub : config_.subscriptions) {
+    if (sub.topic_name == topic_name) {
+      return &sub;
+    }
+  }
+  return nullptr;
+}
+
+bool AxonRecorder::topic_allowed_by_policy_locked(
+  const std::string& topic_name, std::string* reason
+) const {
+  const auto& policy = config_.recording.topic_policy;
+  if (policy.empty()) {
+    if (reason != nullptr) {
+      *reason = "allowed by empty topic policy";
+    }
+    return true;
+  }
+
+  if (exact_rule_matches(policy.deny_exact, topic_name)) {
+    if (reason != nullptr) {
+      *reason = "matched deny_exact rule";
+    }
+    return false;
+  }
+
+  std::string matched_regex;
+  if (regex_rule_matches(policy.deny_regex, topic_name, &matched_regex)) {
+    if (reason != nullptr) {
+      *reason = "matched deny_regex rule '" + matched_regex + "'";
+    }
+    return false;
+  }
+
+  if (!policy.has_allow_rules()) {
+    if (reason != nullptr) {
+      *reason = "allowed because no allow rules are configured";
+    }
+    return true;
+  }
+
+  if (exact_rule_matches(policy.allow_exact, topic_name)) {
+    if (reason != nullptr) {
+      *reason = "matched allow_exact rule";
+    }
+    return true;
+  }
+
+  if (regex_rule_matches(policy.allow_regex, topic_name, &matched_regex)) {
+    if (reason != nullptr) {
+      *reason = "matched allow_regex rule '" + matched_regex + "'";
+    }
+    return true;
+  }
+
+  if (reason != nullptr) {
+    *reason = "did not match any allow rule";
+  }
+  return false;
+}
+
+bool AxonRecorder::validate_required_topics_allowed_by_policy_locked(std::string* error_msg) const {
+  for (const auto& sub : config_.subscriptions) {
+    if (!sub.required || subscription_is_regex(sub)) {
+      continue;
+    }
+    std::string policy_reason;
+    if (!topic_allowed_by_policy_locked(sub.topic_name, &policy_reason)) {
+      if (error_msg != nullptr) {
+        *error_msg = "Required topic '" + sub.topic_name +
+                     "' is not allowed by recording.topic_policy: " + policy_reason;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+bool AxonRecorder::reset_pending_resolved_topics_locked(
+  const TaskConfig& config, std::string* error_msg
+) {
+  pending_resolved_topics_.clear();
+  pending_resolved_topics_initialized_ = true;
+
+  std::unordered_set<std::string> requested_topics(config.topics.begin(), config.topics.end());
+  std::unordered_set<std::string> resolved_topic_names;
+  const bool has_task_topic_filter = !requested_topics.empty();
+
+  auto apply_task_qos = [&](const SubscriptionConfig& subscription, const std::string& topic_name) {
+    RosQosConfig qos = subscription.qos;
+    for (const auto& topic_qos : config.topic_qos) {
+      if (topic_qos.topic_name == topic_name && topic_qos.qos.has_overrides()) {
+        SubscriptionConfig tmp = subscription;
+        apply_qos_override(tmp, topic_qos.qos);
+        qos = tmp.qos;
+      }
+    }
+    return qos;
+  };
+
+  for (const auto& sub : config_.subscriptions) {
+    if (subscription_is_regex(sub)) {
+      continue;
+    }
+    if (has_task_topic_filter && requested_topics.count(sub.topic_name) == 0 && !sub.required) {
+      continue;
+    }
+    std::string policy_reason;
+    if (!topic_allowed_by_policy_locked(sub.topic_name, &policy_reason)) {
+      AXON_LOG_WARN(
+        "Static subscription excluded by topic policy" << axon::logging::kv("topic", sub.topic_name)
+                                                       << axon::logging::kv("reason", policy_reason)
+      );
+      continue;
+    }
+
+    ResolvedTopicConfig resolved;
+    resolved.topic_name = sub.topic_name;
+    resolved.message_type = sub.message_type;
+    resolved.source =
+      has_task_topic_filter && requested_topics.count(sub.topic_name) > 0 ? "task" : "static";
+    resolved.required = sub.required;
+    resolved.qos = apply_task_qos(sub, resolved.topic_name);
+    resolved.subscription = sub;
+    resolved.subscription.qos = resolved.qos;
+
+    pending_resolved_topics_.push_back(std::move(resolved));
+    resolved_topic_names.insert(sub.topic_name);
+  }
+
+  const auto regex_subscription_count = std::count_if(
+    config_.subscriptions.begin(), config_.subscriptions.end(), [](const SubscriptionConfig& sub) {
+      return subscription_is_regex(sub);
+    }
+  );
+  if (regex_subscription_count == 0) {
+    sync_task_topics_from_resolved_locked();
+    return true;
+  }
+
+  std::string discovery_error;
+  auto discovered_topics = discover_topics(&discovery_error);
+  if (!discovered_topics.has_value()) {
+    for (const auto& sub : config_.subscriptions) {
+      if (subscription_is_regex(sub) && sub.required) {
+        if (error_msg != nullptr) {
+          *error_msg = "Required " + subscription_selector_label(sub) +
+                       " could not be resolved: " + discovery_error;
+        }
+        return false;
+      }
+    }
+    AXON_LOG_WARN(
+      "Skipping regex subscriptions because middleware topic discovery failed"
+      << axon::logging::kv("error", discovery_error)
+    );
+    sync_task_topics_from_resolved_locked();
+    return true;
+  }
+
+  for (const auto& sub : config_.subscriptions) {
+    if (!subscription_is_regex(sub)) {
+      continue;
+    }
+
+    std::regex compiled_regex;
+    try {
+      compiled_regex = std::regex(sub.topic_regex);
+    } catch (const std::regex_error& e) {
+      if (error_msg != nullptr) {
+        *error_msg = "Invalid topic_regex '" + sub.topic_regex + "': " + e.what();
+      }
+      return false;
+    }
+
+    size_t accepted_matches = 0;
+    std::vector<std::string> rejected_reasons;
+    for (const auto& topic_info : *discovered_topics) {
+      if (!std::regex_match(topic_info.topic_name, compiled_regex)) {
+        continue;
+      }
+      if (has_task_topic_filter && requested_topics.count(topic_info.topic_name) == 0 &&
+          !sub.required) {
+        continue;
+      }
+      if (resolved_topic_names.count(topic_info.topic_name) > 0) {
+        continue;
+      }
+
+      std::string policy_reason;
+      if (!topic_allowed_by_policy_locked(topic_info.topic_name, &policy_reason)) {
+        rejected_reasons.push_back(
+          topic_info.topic_name + " rejected by topic policy: " + policy_reason
+        );
+        AXON_LOG_WARN(
+          "Regex subscription match excluded by topic policy"
+          << axon::logging::kv("regex", sub.topic_regex)
+          << axon::logging::kv("topic", topic_info.topic_name)
+          << axon::logging::kv("reason", policy_reason)
+        );
+        continue;
+      }
+
+      std::string resolved_message_type = sub.message_type;
+      if (resolved_message_type.empty()) {
+        if (topic_info.message_types.empty()) {
+          rejected_reasons.push_back(topic_info.topic_name + " has no discovered message type");
+          continue;
+        }
+        if (topic_info.message_types.size() > 1) {
+          rejected_reasons.push_back(
+            topic_info.topic_name + " has multiple discovered message types: " +
+            join_strings(topic_info.message_types, ", ")
+          );
+          continue;
+        }
+        resolved_message_type = topic_info.message_types.front();
+      } else if (!topic_info.message_types.empty() &&
+                 !discovered_types_contain(topic_info.message_types, resolved_message_type)) {
+        rejected_reasons.push_back(
+          topic_info.topic_name + " discovered type(s) " +
+          join_strings(topic_info.message_types, ", ") + " did not match configured message_type " +
+          resolved_message_type
+        );
+        continue;
+      }
+
+      ResolvedTopicConfig resolved;
+      resolved.topic_name = topic_info.topic_name;
+      resolved.message_type = resolved_message_type;
+      resolved.source = "regex";
+      resolved.required = sub.required;
+      resolved.qos = apply_task_qos(sub, resolved.topic_name);
+      resolved.subscription = sub;
+      resolved.subscription.topic_name = resolved.topic_name;
+      resolved.subscription.topic_regex.clear();
+      resolved.subscription.message_type = resolved.message_type;
+      resolved.subscription.qos = resolved.qos;
+
+      pending_resolved_topics_.push_back(std::move(resolved));
+      resolved_topic_names.insert(topic_info.topic_name);
+      ++accepted_matches;
+    }
+
+    if (sub.required && accepted_matches == 0) {
+      if (error_msg != nullptr) {
+        *error_msg = "Required " + subscription_selector_label(sub) +
+                     " did not resolve any allowed middleware topics";
+        if (!rejected_reasons.empty()) {
+          *error_msg += "; " + rejected_reasons.front();
+        }
+      }
+      return false;
+    }
+  }
+
+  sync_task_topics_from_resolved_locked();
+  if (error_msg != nullptr) {
+    error_msg->clear();
+  }
+  return true;
+}
+
+void AxonRecorder::sync_task_topics_from_resolved_locked() {
+  if (!task_config_.has_value()) {
+    return;
+  }
+
+  std::unordered_set<std::string> seen_topics;
+  task_config_->topics.clear();
+  task_config_->topic_qos.clear();
+  for (const auto& resolved : pending_resolved_topics_) {
+    if (seen_topics.insert(resolved.topic_name).second) {
+      task_config_->topics.push_back(resolved.topic_name);
+    }
+    if (resolved.qos.has_overrides()) {
+      task_config_->topic_qos.push_back({resolved.topic_name, resolved.qos});
+    }
+  }
+}
+
+nlohmann::json AxonRecorder::resolved_topics_json_locked() const {
+  const bool use_active = current_session_subscriptions_initialized_;
+  nlohmann::json topics = nlohmann::json::array();
+
+  if (use_active) {
+    for (const auto& sub : current_session_subscriptions_) {
+      nlohmann::json item;
+      item["topic"] = sub.topic_name;
+      item["message_type"] = sub.message_type;
+      item["source"] = "frozen";
+      item["required"] = sub.required;
+      item["qos"] = qos_config_to_json(sub.qos);
+      topics.push_back(std::move(item));
+    }
+    return topics;
+  }
+
+  if (pending_resolved_topics_initialized_) {
+    for (const auto& resolved : pending_resolved_topics_) {
+      nlohmann::json item;
+      item["topic"] = resolved.topic_name;
+      item["message_type"] = resolved.message_type;
+      item["source"] = resolved.source;
+      item["required"] = resolved.required;
+      item["qos"] = qos_config_to_json(resolved.qos);
+      topics.push_back(std::move(item));
+    }
+    return topics;
+  }
+
+  for (const auto& sub : config_.subscriptions) {
+    nlohmann::json item;
+    item["topic"] = sub.topic_name;
+    item["message_type"] = sub.message_type;
+    item["source"] = "static";
+    item["required"] = sub.required;
+    item["qos"] = qos_config_to_json(sub.qos);
+    topics.push_back(std::move(item));
+  }
+  return topics;
+}
+
+nlohmann::json AxonRecorder::list_resolved_topics_json() const {
+  std::lock_guard<std::mutex> lock(recorder_mutex_);
+  return resolved_topics_json_locked();
+}
+
+nlohmann::json AxonRecorder::topic_policy_status_json_locked() const {
+  const auto& policy = config_.recording.topic_policy;
+  nlohmann::json status;
+  status["enabled"] = !policy.empty();
+  status["allow_mode"] = policy.has_allow_rules() ? "allow_list" : "all_except_deny";
+  status["allow_exact"] = policy.allow_exact;
+  status["allow_regex"] = policy.allow_regex;
+  status["deny_exact"] = policy.deny_exact;
+  status["deny_regex"] = policy.deny_regex;
+  status["excluded_topics"] = nlohmann::json::array();
+  status["regex_subscriptions"] = nlohmann::json::array();
+
+  for (const auto& sub : config_.subscriptions) {
+    if (subscription_is_regex(sub)) {
+      status["regex_subscriptions"].push_back(
+        {{"topic_regex", sub.topic_regex},
+         {"message_type",
+          sub.message_type.empty() ? nlohmann::json(nullptr) : nlohmann::json(sub.message_type)},
+         {"required", sub.required},
+         {"reason", "resolved from middleware discovery"}}
+      );
+      continue;
+    }
+    std::string reason;
+    if (!topic_allowed_by_policy_locked(sub.topic_name, &reason)) {
+      status["excluded_topics"].push_back(
+        {{"topic", sub.topic_name},
+         {"message_type", sub.message_type},
+         {"required", sub.required},
+         {"reason", reason}}
+      );
+    }
+  }
+
+  return status;
+}
+
+nlohmann::json AxonRecorder::topic_policy_status_json() const {
+  std::lock_guard<std::mutex> lock(recorder_mutex_);
+  return topic_policy_status_json_locked();
+}
+
+std::optional<std::vector<SubscriptionConfig>> AxonRecorder::build_session_subscriptions() {
+  std::lock_guard<std::mutex> lock(recorder_mutex_);
+
+  if (!pending_resolved_topics_initialized_) {
+    const TaskConfig resolution_config = task_config_.value_or(TaskConfig{});
+    std::string error_msg;
+    if (!reset_pending_resolved_topics_locked(resolution_config, &error_msg)) {
+      set_error_helper(error_msg);
+      return std::nullopt;
+    }
+  }
+
+  std::vector<SubscriptionConfig> subscriptions;
+  if (pending_resolved_topics_initialized_) {
+    subscriptions.reserve(pending_resolved_topics_.size());
+    for (const auto& resolved : pending_resolved_topics_) {
+      SubscriptionConfig sub = resolved.subscription;
+      sub.topic_name = resolved.topic_name;
+      sub.topic_regex.clear();
+      sub.message_type = resolved.message_type;
+      sub.required = resolved.required;
+      apply_qos_override(sub, resolved.qos);
+      subscriptions.push_back(std::move(sub));
+    }
+    sync_task_topics_from_resolved_locked();
+    return subscriptions;
+  }
+
+  subscriptions = config_.subscriptions;
   if (!task_config_.has_value() || task_config_->topic_qos.empty()) {
     return subscriptions;
   }
@@ -2345,9 +3169,219 @@ std::vector<SubscriptionConfig> AxonRecorder::build_session_subscriptions() cons
   return subscriptions;
 }
 
+bool AxonRecorder::subscribe_topic_from_rpc(const nlohmann::json& params, nlohmann::json& result) {
+  if (get_state() != RecorderState::READY) {
+    set_error_helper(
+      "Cannot subscribe topic from state: " + get_state_string() + ". Must be in READY state."
+    );
+    return false;
+  }
+
+  const std::string topic = trim_ascii(params.value("topic", std::string{}));
+  const std::string explicit_message_type = trim_ascii(params.value("message_type", std::string{}));
+  if (topic.empty()) {
+    set_error_helper("Missing required parameter: topic");
+    return false;
+  }
+
+  TaskConfig updated_config;
+  bool has_updated_config = false;
+  {
+    std::lock_guard<std::mutex> lock(recorder_mutex_);
+    if (!task_config_.has_value()) {
+      set_error_helper("No task configuration cached. Call /rpc/config first.");
+      return false;
+    }
+    if (!pending_resolved_topics_initialized_) {
+      std::string error_msg;
+      if (!reset_pending_resolved_topics_locked(*task_config_, &error_msg)) {
+        set_error_helper(error_msg);
+        return false;
+      }
+    }
+
+    std::string policy_reason;
+    if (!topic_allowed_by_policy_locked(topic, &policy_reason)) {
+      set_error_helper(
+        "Topic '" + topic + "' is not allowed by recording.topic_policy: " + policy_reason
+      );
+      result["topic_policy"] = topic_policy_status_json_locked();
+      return false;
+    }
+
+    auto existing = std::find_if(
+      pending_resolved_topics_.begin(),
+      pending_resolved_topics_.end(),
+      [&](const ResolvedTopicConfig& candidate) {
+        return candidate.topic_name == topic;
+      }
+    );
+
+    RosQosConfig qos = qos_config_from_json_object(params);
+    if (existing != pending_resolved_topics_.end()) {
+      if (!explicit_message_type.empty()) {
+        existing->message_type = explicit_message_type;
+        existing->source = "manual";
+        existing->subscription.message_type = explicit_message_type;
+      }
+      if (qos.has_overrides()) {
+        existing->qos = qos;
+        existing->subscription.qos = qos;
+      }
+      sync_task_topics_from_resolved_locked();
+      updated_config = *task_config_;
+      has_updated_config = true;
+      result["resolved_topics"] = resolved_topics_json_locked();
+    } else {
+      ResolvedTopicConfig resolved;
+      if (const auto* configured = find_config_subscription(topic)) {
+        resolved.topic_name = configured->topic_name;
+        resolved.message_type =
+          explicit_message_type.empty() ? configured->message_type : explicit_message_type;
+        resolved.source = explicit_message_type.empty() ? "static" : "manual";
+        resolved.required = configured->required;
+        resolved.qos = configured->qos;
+        resolved.subscription = *configured;
+        if (qos.has_overrides()) {
+          SubscriptionConfig tmp = *configured;
+          apply_qos_override(tmp, qos);
+          resolved.qos = tmp.qos;
+        }
+        resolved.subscription.topic_name = resolved.topic_name;
+        resolved.subscription.message_type = resolved.message_type;
+        resolved.subscription.topic_regex.clear();
+        resolved.subscription.qos = resolved.qos;
+      } else {
+        std::string discovered_message_type;
+        if (explicit_message_type.empty()) {
+          std::string discovery_error;
+          auto discovered = discover_topic_message_type(topic, &discovery_error);
+          if (discovered.has_value()) {
+            discovered_message_type = *discovered;
+          } else {
+            set_error_helper(
+              "Topic '" + topic +
+              "' is not in static subscriptions and message_type was not provided; " +
+              discovery_error
+            );
+            return false;
+          }
+        }
+        const std::string resolved_message_type =
+          explicit_message_type.empty() ? discovered_message_type : explicit_message_type;
+        if (resolved_message_type.empty()) {
+          set_error_helper(
+            "Topic '" + topic +
+            "' is not in static subscriptions; provide message_type for explicit subscribe"
+          );
+          return false;
+        }
+        resolved.topic_name = topic;
+        resolved.message_type = resolved_message_type;
+        resolved.source = explicit_message_type.empty() ? "discovered" : "manual";
+        resolved.required = false;
+        resolved.qos = qos;
+        resolved.subscription.topic_name = topic;
+        resolved.subscription.message_type = resolved_message_type;
+        resolved.subscription.qos = qos;
+      }
+
+      pending_resolved_topics_.push_back(std::move(resolved));
+      sync_task_topics_from_resolved_locked();
+      updated_config = *task_config_;
+      has_updated_config = true;
+      result["resolved_topics"] = resolved_topics_json_locked();
+    }
+  }
+
+  if (has_updated_config && http_server_) {
+    http_server_->broadcast_config_change(&updated_config);
+  }
+  if (has_updated_config && ws_rpc_client_) {
+    ws_rpc_client_->send_config_update(updated_config);
+  }
+  return true;
+}
+
+bool AxonRecorder::unsubscribe_topic_from_rpc(
+  const nlohmann::json& params, nlohmann::json& result
+) {
+  if (get_state() != RecorderState::READY) {
+    set_error_helper(
+      "Cannot unsubscribe topic from state: " + get_state_string() + ". Must be in READY state."
+    );
+    return false;
+  }
+
+  const std::string topic = trim_ascii(params.value("topic", std::string{}));
+  if (topic.empty()) {
+    set_error_helper("Missing required parameter: topic");
+    return false;
+  }
+
+  TaskConfig updated_config;
+  bool has_updated_config = false;
+  {
+    std::lock_guard<std::mutex> lock(recorder_mutex_);
+    if (!task_config_.has_value()) {
+      set_error_helper("No task configuration cached. Call /rpc/config first.");
+      return false;
+    }
+    if (!pending_resolved_topics_initialized_) {
+      std::string error_msg;
+      if (!reset_pending_resolved_topics_locked(*task_config_, &error_msg)) {
+        set_error_helper(error_msg);
+        return false;
+      }
+    }
+
+    const auto required = std::find_if(
+      pending_resolved_topics_.begin(),
+      pending_resolved_topics_.end(),
+      [&](const ResolvedTopicConfig& candidate) {
+        return candidate.topic_name == topic && candidate.required;
+      }
+    );
+    if (required != pending_resolved_topics_.end()) {
+      set_error_helper("Cannot unsubscribe required topic: " + topic);
+      return false;
+    }
+
+    const auto original_size = pending_resolved_topics_.size();
+    pending_resolved_topics_.erase(
+      std::remove_if(
+        pending_resolved_topics_.begin(),
+        pending_resolved_topics_.end(),
+        [&](const ResolvedTopicConfig& candidate) {
+          return candidate.topic_name == topic;
+        }
+      ),
+      pending_resolved_topics_.end()
+    );
+
+    if (pending_resolved_topics_.size() == original_size) {
+      set_error_helper("Topic is not in resolved topic set: " + topic);
+      return false;
+    }
+
+    sync_task_topics_from_resolved_locked();
+    updated_config = *task_config_;
+    has_updated_config = true;
+    result["resolved_topics"] = resolved_topics_json_locked();
+  }
+
+  if (has_updated_config && http_server_) {
+    http_server_->broadcast_config_change(&updated_config);
+  }
+  if (has_updated_config && ws_rpc_client_) {
+    ws_rpc_client_->send_config_update(updated_config);
+  }
+  return true;
+}
+
 const std::vector<SubscriptionConfig>& AxonRecorder::active_subscriptions() const {
-  return current_session_subscriptions_.empty() ? config_.subscriptions
-                                                : current_session_subscriptions_;
+  return current_session_subscriptions_initialized_ ? current_session_subscriptions_
+                                                    : config_.subscriptions;
 }
 
 bool AxonRecorder::register_topics() {
@@ -2724,12 +3758,19 @@ bool AxonRecorder::start_ws_rpc_client(const WsClientConfig& config) {
     return false;
   }
 
-  AXON_LOG_INFO("Starting WebSocket RPC client, url=" << config.url);
+  WsClientConfig effective_config = config;
+  std::string error_message;
+  if (!resolve_ws_client_auth_config(config, &effective_config, &error_message)) {
+    set_error_helper(error_message);
+    return false;
+  }
+
+  AXON_LOG_INFO("Starting WebSocket RPC client, url=" << effective_config.url);
 
   RpcCallbacks callbacks = make_rpc_callbacks();
 
   // Create WS RPC client and run io_context on a dedicated thread
-  ws_rpc_client_ = std::make_unique<WsRpcClient>(ws_ioc_, config);
+  ws_rpc_client_ = std::make_unique<WsRpcClient>(ws_ioc_, effective_config);
   ws_rpc_client_->register_callbacks(callbacks);
   ws_rpc_client_->start();
 

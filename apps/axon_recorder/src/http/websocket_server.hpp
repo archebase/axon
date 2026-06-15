@@ -60,6 +60,7 @@ public:
     uint32_t ping_timeout_ms;
     uint32_t stats_interval_ms;
     size_t max_messages_per_second;
+    std::string auth_token;
 
     Config()
         : host("0.0.0.0")
@@ -68,7 +69,8 @@ public:
         , ping_interval_ms(30000)
         , ping_timeout_ms(10000)
         , stats_interval_ms(1000)
-        , max_messages_per_second(100) {}
+        , max_messages_per_second(100)
+        , auth_token("") {}
   };
 
   /**

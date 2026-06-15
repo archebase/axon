@@ -15,6 +15,7 @@
 
 #include "../config/task_config.hpp"
 #include "../core/sensitive_data_filter.hpp"
+#include "rpc_auth.hpp"
 
 // Logging infrastructure
 #define AXON_LOG_COMPONENT "ws_rpc_client"
@@ -54,6 +55,34 @@ nlohmann::json qos_config_to_json(const RosQosConfig& qos) {
 }
 
 }  // namespace
+
+bool resolve_ws_client_auth_config(
+  const WsClientConfig& input, WsClientConfig* resolved, std::string* error_message
+) {
+  if (resolved == nullptr) {
+    if (error_message != nullptr) {
+      *error_message = "WebSocket auth config output pointer is null";
+    }
+    return false;
+  }
+
+  *resolved = input;
+  std::string resolved_token;
+  std::string error;
+  if (!resolve_auth_token_config(
+        input.auth_token, input.auth_token_file, false, &resolved_token, &error
+      )) {
+    if (error_message != nullptr) {
+      *error_message = "WebSocket " + error;
+    }
+    return false;
+  }
+  resolved->auth_token = std::move(resolved_token);
+  if (error_message != nullptr) {
+    error_message->clear();
+  }
+  return true;
+}
 
 WsRpcClient::WsRpcClient(net::io_context& ioc, const WsClientConfig& config)
     : config_(config)
@@ -227,6 +256,21 @@ void WsRpcClient::send_state_update(
 }
 
 void WsRpcClient::send_config_update(const TaskConfig& config) {
+  nlohmann::json resolved_topics;
+  if (callbacks_.list_resolved_topics) {
+    try {
+      resolved_topics = callbacks_.list_resolved_topics();
+    } catch (const std::exception& e) {
+      AXON_LOG_WARN("Failed to collect resolved topics for config update" << kv("error", e.what()));
+    }
+  }
+
+  send_message(build_ws_config_applied_message(config, resolved_topics));
+}
+
+nlohmann::json build_ws_config_applied_message(
+  const TaskConfig& config, const nlohmann::json& resolved_topics
+) {
   nlohmann::json msg;
   msg["type"] = "config_applied";
   msg["timestamp"] = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -273,9 +317,14 @@ void WsRpcClient::send_config_update(const TaskConfig& config) {
     }
     data["topic_qos"] = topic_qos;
   }
+  if (!resolved_topics.is_null()) {
+    data["resolved_topics"] = resolved_topics;
+    if (resolved_topics.is_array()) {
+      data["resolved_topic_count"] = resolved_topics.size();
+    }
+  }
   msg["data"] = data;
-
-  send_message(msg);
+  return msg;
 }
 
 void WsRpcClient::do_resolve() {
@@ -546,6 +595,12 @@ void WsRpcClient::handle_server_message(const nlohmann::json& msg) {
     response = handle_rpc_batch_finish(callbacks_, params);
   } else if (action == "cancel_batch") {
     response = handle_rpc_batch_cancel(callbacks_, params);
+  } else if (action == "list_resolved_topics") {
+    response = handle_rpc_list_resolved_topics(callbacks_, params);
+  } else if (action == "subscribe_topic") {
+    response = handle_rpc_subscribe_topic(callbacks_, params);
+  } else if (action == "unsubscribe_topic") {
+    response = handle_rpc_unsubscribe_topic(callbacks_, params);
   } else if (action == "get_log_levels") {
     response = handle_rpc_get_log_levels(callbacks_, params);
   } else if (action == "set_log_levels") {

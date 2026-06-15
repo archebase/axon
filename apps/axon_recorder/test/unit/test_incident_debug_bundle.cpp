@@ -85,9 +85,15 @@ TEST_F(IncidentDebugBundleTest, CreatesBundleManifestAndRedactsSensitiveFields) 
 
   RecorderConfig recorder_config;
   recorder_config.recording.sidecar_json_enabled = false;
+  recorder_config.http_server.auth_token = "local_token_must_not_appear";
+  recorder_config.http_server.auth_token_file = "/var/lib/axon/secrets/recorder_http.token";
   recorder_config.rpc.ws_client.auth_token = "also_must_not_appear";
+  recorder_config.rpc.ws_client.auth_token_file = "/var/lib/axon/secrets/ws_client.token";
   recorder_config.rpc.ws_client.ping_interval_ms = 12000;
   recorder_config.rpc.ws_client.ping_timeout_ms = 3000;
+  recorder_config.security.strict_local_http = true;
+  recorder_config.security.callback_allowlist.allowed_hosts = {"keystone.local"};
+  recorder_config.security.callback_allowlist.allowed_path_prefixes = {"/api/axon/callbacks/"};
 
   IncidentDebugBundleRequest request;
   request.config.enabled = true;
@@ -101,7 +107,10 @@ TEST_F(IncidentDebugBundleTest, CreatesBundleManifestAndRedactsSensitiveFields) 
   request.diagnostic_snapshot = {
     {"status", "critical"},
     {"api_token", "secret-token"},
-    {"nested", {{"access_key", "access-key-value"}, {"safe", "visible"}}}
+    {"nested",
+     {{"access_key", "access-key-value"},
+      {"access_key_file", "/etc/axon/s3-access.key"},
+      {"safe", "visible"}}}
   };
 
   IncidentDebugBundleWriter writer;
@@ -120,8 +129,28 @@ TEST_F(IncidentDebugBundleTest, CreatesBundleManifestAndRedactsSensitiveFields) 
   EXPECT_EQ(manifest["config"]["task_config"]["task_id"], "task_001");
   EXPECT_EQ(manifest["config"]["recorder_config"]["rpc"]["ws_client"]["ping_interval_ms"], 12000);
   EXPECT_EQ(manifest["config"]["recorder_config"]["rpc"]["ws_client"]["ping_timeout_ms"], 3000);
+  EXPECT_EQ(
+    manifest["config"]["recorder_config"]["rpc"]["ws_client"]["auth_token_file"],
+    "/var/lib/axon/secrets/ws_client.token"
+  );
+  EXPECT_EQ(
+    manifest["config"]["recorder_config"]["http_server"]["auth_token_file"],
+    "/var/lib/axon/secrets/recorder_http.token"
+  );
+  EXPECT_TRUE(manifest["config"]["recorder_config"]["security"]["strict_local_http"]);
+  EXPECT_EQ(
+    manifest["config"]["recorder_config"]["security"]["callback_allowlist"]["allowed_hosts"][0],
+    "keystone.local"
+  );
+  EXPECT_EQ(
+    manifest["config"]["recorder_config"]["security"]["callback_allowlist"]["allowed_path_prefixes"]
+            [0],
+    "/api/axon/callbacks/"
+  );
+  EXPECT_EQ(manifest.dump().find("local_token_must_not_appear"), std::string::npos);
   EXPECT_EQ(manifest["diagnostics"]["api_token"], "[REDACTED]");
   EXPECT_EQ(manifest["diagnostics"]["nested"]["access_key"], "[REDACTED]");
+  EXPECT_EQ(manifest["diagnostics"]["nested"]["access_key_file"], "/etc/axon/s3-access.key");
   EXPECT_EQ(manifest["diagnostics"]["nested"]["safe"], "visible");
   EXPECT_EQ(
     manifest["runtime"]["launch"]["files"][0]["path"], "/opt/robot/launch/recording.launch.py"

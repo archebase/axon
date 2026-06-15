@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <sstream>
+#include <utility>
 
 // Clock utilities
 namespace {
@@ -70,24 +72,8 @@ bool WorkerThreadPool::create_topic_worker(
   // Check if topic already exists
   auto it = topic_contexts_.find(topic);
   if (it != topic_contexts_.end()) {
-    auto context = it->second;
-
-    // If worker is already running, this is a no-op (idempotent)
-    if (context->running.load(std::memory_order_acquire)) {
-      AXON_LOG_DEBUG("Topic worker already running" << axon::logging::kv("topic", topic));
-      return true;
-    }
-
-    // Update handler and restart the worker
-    context->handler = std::move(handler);
-    context->batch_config = batch;
-
-    // Start the worker thread
-    context->running.store(true, std::memory_order_release);
-    context->worker_thread = std::thread(&WorkerThreadPool::worker_thread_func, this, context);
-
-    AXON_LOG_INFO("Restarted topic worker" << axon::logging::kv("topic", topic));
-    return true;
+    AXON_LOG_DEBUG("Topic worker already exists" << axon::logging::kv("topic", topic));
+    return false;
   }
 
   // Create context using shared_ptr
@@ -116,22 +102,8 @@ bool WorkerThreadPool::create_topic_worker(
 
   auto it = topic_contexts_.find(topic);
   if (it != topic_contexts_.end()) {
-    auto context = it->second;
-
-    if (context->running.load(std::memory_order_acquire)) {
-      AXON_LOG_DEBUG("Topic worker already running" << axon::logging::kv("topic", topic));
-      return true;
-    }
-
-    context->latency_handler = std::move(handler);
-    context->batch_config = batch;
-    context->running.store(true, std::memory_order_release);
-    context->worker_thread = std::thread(&WorkerThreadPool::worker_thread_func, this, context);
-
-    AXON_LOG_INFO(
-      "Restarted topic worker with latency tracking" << axon::logging::kv("topic", topic)
-    );
-    return true;
+    AXON_LOG_DEBUG("Topic worker already exists" << axon::logging::kv("topic", topic));
+    return false;
   }
 
   auto context = std::make_shared<TopicContext>();
@@ -624,14 +596,19 @@ void WorkerThreadPool::flush_writer_batch(
   }
 
   size_t written_count = 0;
+  std::string error_context;
   const uint64_t write_start_ns = get_steady_clock_ns();
   try {
     if (latency_batch_handler_) {
       written_count = latency_batch_handler_(views);
+    } else {
+      error_context = "writer batch handler not configured";
     }
   } catch (const std::exception& e) {
+    error_context = std::string("exception: ") + e.what();
     AXON_LOG_ERROR("Writer batch exception" << axon::logging::kv("error", e.what()));
   } catch (...) {
+    error_context = "unknown exception";
     AXON_LOG_ERROR("Writer batch unknown exception");
   }
   const uint64_t write_duration_ns = get_steady_clock_ns() - write_start_ns;
@@ -673,10 +650,56 @@ void WorkerThreadPool::flush_writer_batch(
   }
 
   if (written_count < batch.size()) {
+    if (error_context.empty()) {
+      error_context = "handler returned fewer written messages than batch size";
+    }
+
+    std::vector<std::pair<std::string, size_t>> topic_counts;
+    for (const auto& queued : batch) {
+      const std::string topic =
+        queued.context ? queued.context->topic_name : std::string("<missing-context>");
+      auto existing =
+        std::find_if(topic_counts.begin(), topic_counts.end(), [&](const auto& entry) {
+          return entry.first == topic;
+        });
+      if (existing == topic_counts.end()) {
+        topic_counts.emplace_back(topic, 1);
+      } else {
+        existing->second += 1;
+      }
+    }
+
+    std::ostringstream topic_summary;
+    for (size_t i = 0; i < topic_counts.size(); ++i) {
+      if (i > 0) {
+        topic_summary << ",";
+      }
+      topic_summary << topic_counts[i].first << ":" << topic_counts[i].second;
+    }
+
+    const char* flush_reason = "unknown";
+    switch (reason) {
+      case WriterFlushReason::Messages:
+        flush_reason = "messages";
+        break;
+      case WriterFlushReason::Bytes:
+        flush_reason = "bytes";
+        break;
+      case WriterFlushReason::Time:
+        flush_reason = "time";
+        break;
+      case WriterFlushReason::Stop:
+        flush_reason = "stop";
+        break;
+    }
+
     writer_partial_failures_.fetch_add(1, std::memory_order_relaxed);
     AXON_LOG_WARN(
       "Writer batch partially written" << axon::logging::kv("written", written_count)
                                        << axon::logging::kv("batch_size", batch.size())
+                                       << axon::logging::kv("flush_reason", flush_reason)
+                                       << axon::logging::kv("topic_summary", topic_summary.str())
+                                       << axon::logging::kv("error_context", error_context)
     );
   }
 

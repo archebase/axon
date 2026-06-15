@@ -5,6 +5,7 @@
 #ifndef AXON_RECORDER_CONFIG_PARSER_HPP
 #define AXON_RECORDER_CONFIG_PARSER_HPP
 
+#include <nlohmann/json.hpp>
 #include <yaml-cpp/yaml.h>
 
 #include <memory>
@@ -32,6 +33,7 @@ struct LoggingConfig;
 struct IncidentBundleConfig;
 struct HttpServerConfig;
 struct RpcModeConfig;
+struct SecurityConfig;
 struct RecorderConfig;
 
 /**
@@ -72,6 +74,12 @@ public:
   static bool validate_upload_config(const UploadConfig& upload, std::string& error_msg);
 
   /**
+   * Build validation-only diagnostics for static subscriptions after applying
+   * recording.topic_policy. This does not require middleware discovery.
+   */
+  static nlohmann::json build_topic_policy_report(const RecorderConfig& config);
+
+  /**
    * Get last error message
    */
   std::string get_last_error() const {
@@ -87,6 +95,7 @@ private:
   bool parse_incident_bundle(const YAML::Node& node, IncidentBundleConfig& incident_bundle);
   bool parse_http_server(const YAML::Node& node, HttpServerConfig& http_server);
   bool parse_rpc(const YAML::Node& node, RpcModeConfig& rpc);
+  bool parse_security(const YAML::Node& node, SecurityConfig& security);
 
   // Last error message
   mutable std::string last_error_;

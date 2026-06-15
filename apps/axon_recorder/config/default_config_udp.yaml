@@ -130,6 +130,14 @@ recording:
   # See core/axon_mcap/mcap_writer_wrapper.hpp.
   compression_level: 3
 
+  # Optional topic allow/deny policy applied to static subscriptions and
+  # ready-state subscribe_topic RPC. Deny rules take precedence over allow rules.
+  topic_policy:
+    allow_exact: []
+    allow_regex: []
+    deny_exact: []
+    deny_regex: []
+
   # Disk usage limits for recorder-managed local storage.
   # The monitor sums files under dataset.path plus enabled upload backlog paths.
   # max_disk_usage_gb remains as a backward-compatible hard limit alias.
@@ -191,6 +199,7 @@ http_server:
   host: "0.0.0.0"                # Bind address (0.0.0.0 for all interfaces)
   port: 8080                     # Port number
   auth_token: ""                 # Authentication token (empty = no authentication)
+  auth_token_file: ""            # If set, read or generate the local HTTP RPC token here
 
 # ============================================================================
 # RPC Mode Configuration
@@ -209,6 +218,7 @@ rpc:
 
     # Optional JWT token for authentication during handshake
     auth_token: ""
+    auth_token_file: ""                # Preferred production token source; overrides auth_token
 
     # Reconnection settings with exponential backoff
     reconnect_initial_delay_ms: 1000
@@ -226,3 +236,13 @@ rpc:
     time_gap_critical_threshold_ms: 5000
     time_gap_max_round_trip_ms: 2000
     time_gap_stale_after_ms: 60000
+
+# ============================================================================
+# Security
+# ============================================================================
+security:
+  strict_local_http: false
+  callback_allowlist:
+    allowed_schemes: []
+    allowed_hosts: []
+    allowed_path_prefixes: []

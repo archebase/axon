@@ -196,6 +196,8 @@ void MetadataInjector::reset_recording_state() {
   start_time_ = std::chrono::system_clock::time_point{};
   finish_time_ = std::chrono::system_clock::time_point{};
   topic_stats_.clear();
+  writer_health_summary_ = WriterHealthSummary{};
+  has_writer_health_summary_ = false;
   sidecar_path_.clear();
   checksum_.clear();
   injected_message_count_ = 0;
@@ -233,6 +235,11 @@ void MetadataInjector::update_topic_stats(
       it->second.message_type = message_type;
     }
   }
+}
+
+void MetadataInjector::set_writer_health_summary(const WriterHealthSummary& summary) {
+  writer_health_summary_ = summary;
+  has_writer_health_summary_ = true;
 }
 
 bool MetadataInjector::inject_metadata(
@@ -362,6 +369,20 @@ bool MetadataInjector::generate_sidecar_json(
   nlohmann::json sidecar =
     build_sidecar_from_metadata(sidecar_meta, task_meta, device_meta, recording_meta, topics_meta);
   sidecar["recording"]["checksum_sha256"] = checksum_;
+  if (has_writer_health_summary_) {
+    const std::string error = writer_health_summary_.writer_partial_failures > 0
+                                ? "writer_partial_failures=" +
+                                    std::to_string(writer_health_summary_.writer_partial_failures)
+                                : "";
+    sidecar["writer_health"] = {
+      {"state", writer_health_summary_.state},
+      {"writer_stall_state", writer_health_summary_.writer_stall_state},
+      {"writer_stall_suspected", writer_health_summary_.writer_stall_suspected},
+      {"writer_partial_failures", writer_health_summary_.writer_partial_failures},
+      {"writer_queue_overflows", writer_health_summary_.writer_queue_overflows},
+      {"error", error.empty() ? nlohmann::json(nullptr) : nlohmann::json(error)},
+    };
+  }
 
   // Atomic write: write to temp file, then rename
   std::filesystem::path mcap_fs_path(mcap_path);
