@@ -6,17 +6,20 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -44,6 +47,26 @@ std::string env_or_empty(const char* name) {
   return value == nullptr ? "" : std::string(value);
 }
 
+std::string trim_copy(std::string value) {
+  auto is_space = [](unsigned char c) {
+    return std::isspace(c) != 0;
+  };
+  value.erase(value.begin(), std::find_if(value.begin(), value.end(), [&](unsigned char c) {
+                return !is_space(c);
+              }));
+  value.erase(
+    std::find_if(
+      value.rbegin(),
+      value.rend(),
+      [&](unsigned char c) {
+        return !is_space(c);
+      }
+    ).base(),
+    value.end()
+  );
+  return value;
+}
+
 std::string to_lower(std::string value) {
   std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
@@ -57,6 +80,30 @@ bool starts_with(const std::string& value, const std::string& prefix) {
 
 bool contains_ci(const std::string& value, const std::string& needle) {
   return to_lower(value).find(to_lower(needle)) != std::string::npos;
+}
+
+bool parse_bool_env(const std::string& value) {
+  const std::string normalized = to_lower(trim_copy(value));
+  return normalized == "1" || normalized == "true" || normalized == "yes" || normalized == "on";
+}
+
+std::optional<int> parse_positive_int(const std::string& value) {
+  if (value.empty()) {
+    return std::nullopt;
+  }
+
+  char* end = nullptr;
+  errno = 0;
+  const long parsed = std::strtol(value.c_str(), &end, 10);
+  if (errno != 0 || end == value.c_str() || *end != '\0' || parsed <= 0 ||
+      parsed > std::numeric_limits<int>::max()) {
+    return std::nullopt;
+  }
+  return static_cast<int>(parsed);
+}
+
+int clamp_int(int value, int min_value, int max_value) {
+  return std::max(min_value, std::min(value, max_value));
 }
 
 std::time_t file_time_to_time_t(const fs::file_time_type& file_time) {
@@ -116,6 +163,259 @@ void send_json(httplib::Response& res, const json& body, int status = 200) {
 
 void send_error(httplib::Response& res, int status, const std::string& message) {
   send_json(res, json{{"success", false}, {"message", message}}, status);
+}
+
+bool is_loopback_client(const std::string& remote_addr) {
+  return remote_addr == "::1" || remote_addr == "localhost" || starts_with(remote_addr, "127.");
+}
+
+std::optional<std::string> load_recorder_auth_token(
+  const std::string& token_file, std::string& error
+) {
+  if (token_file.empty()) {
+    return std::nullopt;
+  }
+
+  std::error_code ec;
+  if (!fs::exists(token_file, ec)) {
+    return std::nullopt;
+  }
+  if (ec) {
+    error = "failed to inspect recorder auth token file";
+    return std::nullopt;
+  }
+  if (!fs::is_regular_file(token_file, ec)) {
+    error = "recorder auth token path is not a regular file";
+    return std::nullopt;
+  }
+  if (ec) {
+    error = "failed to inspect recorder auth token file";
+    return std::nullopt;
+  }
+
+  std::ifstream file(token_file, std::ios::binary);
+  if (!file) {
+    error = "failed to read recorder auth token file";
+    return std::nullopt;
+  }
+
+  std::ostringstream buffer;
+  buffer << file.rdbuf();
+  const std::string token = trim_copy(buffer.str());
+  if (token.empty()) {
+    return std::nullopt;
+  }
+  return token;
+}
+
+httplib::Headers build_recorder_proxy_headers(
+  const PanelApiOptions& options, const httplib::Request& req, std::string& error
+) {
+  httplib::Headers headers;
+
+  const std::string token_file = trim_copy(options.recorder_auth_token_file);
+  auto token = load_recorder_auth_token(token_file, error);
+  if (!error.empty()) {
+    return headers;
+  }
+  if (token.has_value()) {
+    headers.emplace("Authorization", "Bearer " + token.value());
+  }
+
+  const std::string content_type = req.get_header_value("Content-Type");
+  if (!content_type.empty()) {
+    headers.emplace("Content-Type", content_type);
+  }
+  return headers;
+}
+
+struct RecorderHttpResult {
+  bool ok = false;
+  int status = 0;
+  std::string body;
+  std::string message;
+};
+
+RecorderHttpResult fetch_recorder_get_json(
+  const PanelApiOptions& options, const httplib::Headers& headers, const std::string& path
+) {
+  httplib::Client client(options.recorder_host, options.recorder_rpc_port);
+  const int timeout_ms = std::max(1, options.recorder_request_timeout_ms);
+  client.set_connection_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+  client.set_read_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+  client.set_write_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+
+  auto response = client.Get(path, headers);
+  if (!response) {
+    return RecorderHttpResult{false, 0, "", "failed to reach recorder HTTP RPC endpoint"};
+  }
+  if (response->status < 200 || response->status >= 300) {
+    return RecorderHttpResult{
+      false,
+      response->status,
+      response->body,
+      "recorder HTTP RPC endpoint returned status " + std::to_string(response->status)
+    };
+  }
+  return RecorderHttpResult{true, response->status, response->body, ""};
+}
+
+bool write_sse_event(httplib::DataSink& sink, const std::string& event, const json& data) {
+  const std::string payload = "event: " + event + "\n" + "data: " + data.dump() + "\n\n";
+  return sink.write(payload.data(), payload.size());
+}
+
+bool forward_recorder_json_event(
+  httplib::DataSink& sink, const RecorderHttpResult& result, const std::string& event_name
+) {
+  if (!result.ok) {
+    return write_sse_event(
+      sink,
+      "recorder_error",
+      json{{"source", event_name}, {"status", result.status}, {"message", result.message}}
+    );
+  }
+
+  try {
+    const json body = json::parse(result.body);
+    if (!body.value("success", false)) {
+      return write_sse_event(
+        sink,
+        "recorder_error",
+        json{
+          {"source", event_name},
+          {"status", result.status},
+          {"message", body.value("message", "recorder request failed")}
+        }
+      );
+    }
+    return write_sse_event(sink, event_name, body.value("data", json::object()));
+  } catch (const json::exception& e) {
+    return write_sse_event(
+      sink,
+      "recorder_error",
+      json{{"source", event_name}, {"status", result.status}, {"message", e.what()}}
+    );
+  }
+}
+
+void copy_recorder_response(const httplib::Response& upstream, httplib::Response& res) {
+  res.status = upstream.status;
+  res.set_header("Cache-Control", "no-store");
+  const std::string content_type = upstream.get_header_value("Content-Type");
+  res.set_content(upstream.body, content_type.empty() ? "application/json" : content_type.c_str());
+}
+
+void proxy_recorder_http_request(
+  const PanelApiOptions& options, const httplib::Request& req, httplib::Response& res
+) {
+  if (options.recorder_host.empty() || options.recorder_rpc_port <= 0 ||
+      options.recorder_rpc_port > 65535) {
+    send_error(res, 500, "recorder proxy target is not configured");
+    return;
+  }
+  if (!options.recorder_proxy_allow_remote_clients && !is_loopback_client(req.remote_addr)) {
+    send_error(res, 403, "recorder RPC proxy only accepts loopback clients by default");
+    return;
+  }
+
+  std::string header_error;
+  httplib::Headers headers = build_recorder_proxy_headers(options, req, header_error);
+  if (!header_error.empty()) {
+    send_error(res, 500, header_error);
+    return;
+  }
+
+  const std::string target = req.target.empty() ? req.path : req.target;
+  httplib::Client client(options.recorder_host, options.recorder_rpc_port);
+  const int timeout_ms = std::max(1, options.recorder_request_timeout_ms);
+  client.set_connection_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+  client.set_read_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+  client.set_write_timeout(timeout_ms / 1000, (timeout_ms % 1000) * 1000);
+
+  httplib::Result upstream;
+  if (req.method == "GET") {
+    upstream = client.Get(target, headers);
+  } else if (req.method == "POST") {
+    const std::string content_type = req.get_header_value("Content-Type");
+    upstream = client.Post(
+      target, headers, req.body, content_type.empty() ? "application/json" : content_type.c_str()
+    );
+  } else {
+    send_error(res, 405, "unsupported recorder proxy method");
+    return;
+  }
+
+  if (!upstream) {
+    send_error(res, 502, "failed to reach recorder HTTP RPC endpoint");
+    return;
+  }
+  copy_recorder_response(upstream.value(), res);
+}
+
+void handle_recorder_event_stream(
+  const PanelApiOptions& options, const httplib::Request& req, httplib::Response& res
+) {
+  if (options.recorder_host.empty() || options.recorder_rpc_port <= 0 ||
+      options.recorder_rpc_port > 65535) {
+    send_error(res, 500, "recorder proxy target is not configured");
+    return;
+  }
+  if (!options.recorder_proxy_allow_remote_clients && !is_loopback_client(req.remote_addr)) {
+    send_error(res, 403, "recorder event stream only accepts loopback clients by default");
+    return;
+  }
+
+  std::string header_error;
+  httplib::Headers headers = build_recorder_proxy_headers(options, req, header_error);
+  if (!header_error.empty()) {
+    send_error(res, 500, header_error);
+    return;
+  }
+
+  const std::string interval_param = req.get_param_value("interval_ms");
+  const int interval_ms =
+    interval_param.empty()
+      ? 2000
+      : clamp_int(parse_positive_int(interval_param).value_or(2000), 500, 30000);
+  const std::string once_param = to_lower(req.get_param_value("once"));
+  const bool once = once_param == "1" || once_param == "true" || once_param == "yes";
+
+  res.status = 200;
+  res.set_header("Cache-Control", "no-store");
+  res.set_header("X-Accel-Buffering", "no");
+  res.set_chunked_content_provider(
+    "text/event-stream",
+    [options, headers, interval_ms, once](size_t offset, httplib::DataSink& sink) {
+      if (!sink.is_writable()) {
+        return false;
+      }
+
+      if (offset == 0 && !write_sse_event(
+                           sink, "hello", json{{"service", "axon-panel"}, {"stream", "recorder"}}
+                         )) {
+        return false;
+      }
+      if (!forward_recorder_json_event(
+            sink, fetch_recorder_get_json(options, headers, "/rpc/state"), "state"
+          )) {
+        return false;
+      }
+      if (!forward_recorder_json_event(
+            sink, fetch_recorder_get_json(options, headers, "/rpc/stats"), "stats"
+          )) {
+        return false;
+      }
+
+      if (once) {
+        sink.done();
+        return true;
+      }
+
+      std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+      return true;
+    }
+  );
 }
 
 bool is_allowed_user_component(const fs::path& component, bool allow_hidden) {
@@ -788,6 +1088,58 @@ bool save_task_state(const PanelApiOptions& options, const json& state, std::str
   return write_json_file(task_state_file_path(options), state, error);
 }
 
+json upload_policy_metadata_from_sidecar(const fs::path& sidecar) {
+  if (!fs::exists(sidecar)) {
+    return json::object();
+  }
+  const json sidecar_json = read_json_file_or_default(sidecar, json::object());
+  if (!sidecar_json.is_object() || !sidecar_json.contains("upload_policy") ||
+      !sidecar_json["upload_policy"].is_object()) {
+    return json::object();
+  }
+  return sidecar_json["upload_policy"];
+}
+
+void apply_string_metadata(json& task, const json& source, const char* key) {
+  if (source.contains(key) && source[key].is_string()) {
+    task[key] = source[key];
+  }
+}
+
+void apply_upload_policy_metadata(json& task, const json& task_state, const fs::path& sidecar) {
+  json upload_policy = upload_policy_metadata_from_sidecar(sidecar);
+  if (task_state.contains("upload_policy") && task_state["upload_policy"].is_object()) {
+    upload_policy.update(task_state["upload_policy"], true);
+  }
+
+  for (const char* key :
+       {"skipped_reason", "generation_status", "filter_hash", "rule_name", "artifact_type"}) {
+    apply_string_metadata(task, upload_policy, key);
+    apply_string_metadata(task, task_state, key);
+    if (task.contains(key) && task[key].is_string()) {
+      upload_policy[key] = task[key];
+    }
+  }
+
+  if (upload_policy.contains("policy_dry_run") && upload_policy["policy_dry_run"].is_boolean()) {
+    task["policy_dry_run"] = upload_policy["policy_dry_run"];
+  }
+  if (task_state.contains("policy_dry_run") && task_state["policy_dry_run"].is_boolean()) {
+    task["policy_dry_run"] = task_state["policy_dry_run"];
+    upload_policy["policy_dry_run"] = task["policy_dry_run"];
+  }
+  if (upload_policy.contains("actual_topics")) {
+    task["actual_topics"] = upload_policy["actual_topics"];
+  }
+  if (task_state.contains("actual_topics") && task_state["actual_topics"].is_array()) {
+    task["actual_topics"] = task_state["actual_topics"];
+    upload_policy["actual_topics"] = task["actual_topics"];
+  }
+  if (!upload_policy.empty()) {
+    task["upload_policy"] = upload_policy;
+  }
+}
+
 json list_recording_tasks(const PanelApiOptions& options) {
   json tasks = json::array();
   const fs::path root(options.recording_dir);
@@ -823,20 +1175,22 @@ json list_recording_tasks(const PanelApiOptions& options) {
     const json task_state =
       state.contains(task_id) && state[task_id].is_object() ? state[task_id] : json::object();
 
-    tasks.push_back(
-      {{"task_id", task_id},
-       {"name", entry.path().stem().string()},
-       {"path", rel_path},
-       {"absolute_path", entry.path().string()},
-       {"sidecar_path", fs::exists(sidecar) ? sidecar.string() : ""},
-       {"sidecar_exists", fs::exists(sidecar)},
-       {"size", file_size_or_null(entry.path()).value_or(0)},
-       {"modified_at", iso8601_from_time(mtime)},
-       {"modified_epoch", static_cast<uint64_t>(mtime)},
-       {"reviewed", task_state.value("reviewed", false)},
-       {"queued", task_state.value("queued", false)},
-       {"status", task_state.value("status", "local")}}
-    );
+    json task = {
+      {"task_id", task_id},
+      {"name", entry.path().stem().string()},
+      {"path", rel_path},
+      {"absolute_path", entry.path().string()},
+      {"sidecar_path", fs::exists(sidecar) ? sidecar.string() : ""},
+      {"sidecar_exists", fs::exists(sidecar)},
+      {"size", file_size_or_null(entry.path()).value_or(0)},
+      {"modified_at", iso8601_from_time(mtime)},
+      {"modified_epoch", static_cast<uint64_t>(mtime)},
+      {"reviewed", task_state.value("reviewed", false)},
+      {"queued", task_state.value("queued", false)},
+      {"status", task_state.value("status", "local")},
+    };
+    apply_upload_policy_metadata(task, task_state, sidecar);
+    tasks.push_back(std::move(task));
   }
 
   std::sort(tasks.begin(), tasks.end(), [](const json& lhs, const json& rhs) {
@@ -1109,10 +1463,44 @@ PanelApiOptions make_default_panel_api_options() {
     const std::string transfer_dir = env_or_empty("AXON_TRANSFER_DATA_DIR");
     options.recording_dir = transfer_dir.empty() ? "/tmp/axon/recording" : transfer_dir;
   }
+
+  const std::string recorder_host = env_or_empty("AXON_RECORDER_HOST");
+  options.recorder_host = recorder_host.empty() ? "127.0.0.1" : recorder_host;
+
+  if (auto recorder_port = parse_positive_int(env_or_empty("AXON_RECORDER_PORT"))) {
+    options.recorder_rpc_port = *recorder_port;
+  }
+
+  options.recorder_auth_token_file = env_or_empty("AXON_RECORDER_AUTH_TOKEN_FILE");
+
+  if (auto timeout_ms = parse_positive_int(env_or_empty("AXON_PANEL_RECORDER_TIMEOUT_MS"))) {
+    options.recorder_request_timeout_ms = *timeout_ms;
+  }
+
+  options.recorder_proxy_allow_remote_clients =
+    parse_bool_env(env_or_empty("AXON_PANEL_ALLOW_REMOTE_RPC_PROXY"));
   return options;
 }
 
 void register_panel_api(httplib::Server& server, const PanelApiOptions& options) {
+  server.Get("/health", [options](const httplib::Request& req, httplib::Response& res) {
+    proxy_recorder_http_request(options, req, res);
+  });
+
+  server.Get("/rpc/.*", [options](const httplib::Request& req, httplib::Response& res) {
+    proxy_recorder_http_request(options, req, res);
+  });
+
+  server.Post("/rpc/.*", [options](const httplib::Request& req, httplib::Response& res) {
+    proxy_recorder_http_request(options, req, res);
+  });
+
+  server.Get(
+    "/api/panel/recorder/events", [options](const httplib::Request& req, httplib::Response& res) {
+      handle_recorder_event_stream(options, req, res);
+    }
+  );
+
   server.Get(
     "/api/panel/config/status", [options](const httplib::Request&, httplib::Response& res) {
       send_json(res, build_config_status(options));

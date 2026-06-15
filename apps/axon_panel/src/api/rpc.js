@@ -18,16 +18,8 @@ function getBaseUrl() {
     cachedBaseUrl = ''
     return cachedBaseUrl
   }
-  // Production: check runtime config from server first
-  // window.__AXON_CONFIG__ is set by /config.js served from the C++ server
-  if (typeof window.__AXON_CONFIG__ !== 'undefined') {
-    const port = window.__AXON_CONFIG__
-    cachedBaseUrl = `${window.location.protocol}//${window.location.hostname}:${port}`
-    return cachedBaseUrl
-  }
-  // Fallback: derive from panel port (default: panel port - 2)
-  const recorderPort = (parseInt(window.location.port, 10) || 8082) - 2
-  cachedBaseUrl = `${window.location.protocol}//${window.location.hostname}:${recorderPort}`
+  // Production uses the Panel server's same-origin recorder proxy by default.
+  cachedBaseUrl = ''
   return cachedBaseUrl
 }
 

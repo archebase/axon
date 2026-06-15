@@ -6,7 +6,7 @@
         <h1>AxonPanel</h1>
       </div>
       <div class="header-middle">
-        <RpcModeToggle v-model="rpcMode" :ws-connected="wsConnected" />
+        <RpcModeToggle v-model="rpcMode" :ws-available="wsAvailable" />
       </div>
       <div class="header-actions">
         <ConnectionStatus
@@ -28,7 +28,7 @@
           :state="currentState"
           :task-config="taskConfig"
           :stats="stats"
-          @refresh="fetchState"
+          @refresh="refreshAll"
         />
 
         <!-- Control Panel -->
@@ -93,7 +93,8 @@ const showLogs = ref(true)
 const logs = ref([])
 
 // RPC mode: 'ws' (WebSocket only), 'http' (HTTP only)
-const rpcMode = ref(localStorage.getItem('rpcMode') || 'ws')
+const rpcMode = ref(localStorage.getItem('rpcMode') || 'http')
+const wsAvailable = ref(false)
 const wsConnected = ref(false)
 
 // Persist RPC mode preference to localStorage
@@ -107,6 +108,8 @@ const errorCount = computed(() => logs.value.filter(log => log.type === 'error')
 let wsClient = null
 let unsubscribers = []
 let healthCheckInterval = null
+let recorderEventSource = null
+const sseConnected = ref(false)
 
 function addLog(message, type = 'info') {
   const timestamp = new Date().toLocaleTimeString()
@@ -137,6 +140,32 @@ async function fetchHealth() {
   }
 }
 
+function applyStatePayload(data = {}) {
+  const previousState = currentState.value
+  const nextState = data.state || data.current
+  if (nextState) {
+    currentState.value = nextState
+  }
+
+  if (data.task_config) {
+    taskConfig.value = data.task_config
+    if (data.task_config.task_id) {
+      currentTaskId.value = data.task_config.task_id
+    }
+  }
+
+  if (data.task_id !== undefined) {
+    currentTaskId.value = data.task_id
+  }
+
+  if (currentState.value === 'idle' && previousState !== 'idle') {
+    taskConfig.value = null
+    currentTaskId.value = ''
+    stats.value = {}
+    addLog('Recording finished. Local task config cleared.', 'info')
+  }
+}
+
 async function fetchState() {
   if (import.meta.env.DEV) {
     console.log('[App] fetchState() - calling /rpc/state API')
@@ -147,24 +176,7 @@ async function fetchState() {
       console.log('[App] fetchState() - response:', data)
     }
     if (data.success) {
-      const previousState = currentState.value
-      currentState.value = data.data.state
-
-      // Update task config from server response if available
-      if (data.data.task_config) {
-        taskConfig.value = data.data.task_config
-        // Extract task_id from task_config
-        if (data.data.task_config.task_id) {
-          currentTaskId.value = data.data.task_config.task_id
-        }
-      }
-
-      // Clear local task config when transitioning to IDLE
-      if (currentState.value === 'idle' && previousState !== 'idle') {
-        taskConfig.value = null
-        currentTaskId.value = ''
-        addLog('Recording finished. Local task config cleared.', 'info')
-      }
+      applyStatePayload(data.data)
     }
   } catch (error) {
     if (import.meta.env.DEV) {
@@ -209,7 +221,14 @@ async function refreshAll() {
 
 function setupWebSocket() {
   wsClient = getWebSocketClient()
-  
+  wsAvailable.value = wsClient.isEnabled()
+  if (!wsAvailable.value) {
+    if (rpcMode.value === 'ws') {
+      rpcMode.value = 'http'
+    }
+    return
+  }
+
   // Handle connection established (also called on reconnection)
   unsubscribers.push(wsClient.on('connected', async (data) => {
     if (import.meta.env.DEV) {
@@ -224,7 +243,7 @@ function setupWebSocket() {
       currentState.value = data.state
     }
     addLog('WebSocket connected', 'success')
-    
+
     // On reconnection, refresh all page state from server via HTTP
     if (import.meta.env.DEV) {
       console.log('[App] Calling refreshAll() to fetch state from server...')
@@ -241,81 +260,124 @@ function setupWebSocket() {
       addLog(`Failed to refresh state: ${error.message}`, 'error')
     }
   }))
-  
+
   // Handle state changes pushed from server
   unsubscribers.push(wsClient.on('state', (data) => {
-    const previousState = currentState.value
-    if (data.current) {
-      currentState.value = data.current
-    }
-
-    // Update task_id if provided
-    if (data.task_id !== undefined) {
-      currentTaskId.value = data.task_id
-    }
-
-    // Clear local task config and stats when transitioning to IDLE
-    if (currentState.value === 'idle' && previousState !== 'idle') {
-      taskConfig.value = null
-      currentTaskId.value = ''
-      stats.value = {}  // Clear statistics
-      addLog('Recording finished. Local task config cleared.', 'info')
-    }
+    applyStatePayload(data)
+    fetchStats()
 
     if (import.meta.env.DEV) {
       console.log('[App] State update:', data)
     }
   }))
-  
+
   // Handle stats updates pushed from server
   unsubscribers.push(wsClient.on('stats', (data) => {
     stats.value = data
   }))
-  
+
   // Handle config updates pushed from server
   unsubscribers.push(wsClient.on('config', (data) => {
     if (data.action === 'set' && data.task_config) {
       taskConfig.value = data.task_config
       currentTaskId.value = data.task_config.task_id
       addLog('Configuration updated from server', 'info')
+      fetchStats()
     } else if (data.action === 'clear') {
       taskConfig.value = null
       currentTaskId.value = ''
+      stats.value = {}
       addLog('Configuration cleared from server', 'info')
     }
   }))
-  
+
   // Handle log events pushed from server
   unsubscribers.push(wsClient.on('log', (data) => {
     const level = data.level || 'info'
     addLog(data.message, level)
   }))
-  
+
   // Handle error events pushed from server
   unsubscribers.push(wsClient.on('error', (data) => {
     addLog(data.message, 'error')
   }))
-  
+
   // Handle disconnection
   unsubscribers.push(wsClient.on('disconnected', () => {
     connected.value = false
     wsConnected.value = false
     addLog('WebSocket disconnected', 'warning')
   }))
-  
+
   // Connect WebSocket
   wsClient.connect()
+}
+
+function parseEventData(event) {
+  try {
+    return JSON.parse(event.data)
+  } catch (error) {
+    return {}
+  }
+}
+
+function setupRecorderEventStream() {
+  if (wsAvailable.value || typeof EventSource === 'undefined') {
+    return
+  }
+
+  recorderEventSource = new EventSource('/api/panel/recorder/events?interval_ms=2000')
+
+  recorderEventSource.onopen = () => {
+    if (!sseConnected.value) {
+      addLog('Recorder event stream connected', 'success')
+    }
+    sseConnected.value = true
+    connected.value = true
+  }
+
+  recorderEventSource.addEventListener('state', (event) => {
+    applyStatePayload(parseEventData(event))
+  })
+
+  recorderEventSource.addEventListener('stats', (event) => {
+    stats.value = parseEventData(event)
+  })
+
+  recorderEventSource.addEventListener('recorder_error', (event) => {
+    const data = parseEventData(event)
+    addLog(data.message || 'Recorder event stream error', 'warning')
+  })
+
+  recorderEventSource.onerror = () => {
+    if (sseConnected.value) {
+      addLog('Recorder event stream disconnected; using HTTP polling', 'warning')
+    }
+    sseConnected.value = false
+    if (recorderEventSource) {
+      recorderEventSource.close()
+      recorderEventSource = null
+    }
+  }
 }
 
 function cleanupWebSocket() {
   // Unsubscribe all handlers
   unsubscribers.forEach(unsub => unsub())
   unsubscribers = []
-  
+
   // Disconnect WebSocket
   if (wsClient) {
     wsClient.disconnect()
     wsClient = null
+  }
+}
+
+function cleanupRecorderEventStream() {
+  sseConnected.value = false
+  if (recorderEventSource) {
+    recorderEventSource.close()
+    recorderEventSource = null
   }
 }
 
@@ -406,7 +468,7 @@ async function handleCommand(command) {
 
     if (result.success) {
       addLog(result.message, 'success')
-      await fetchState()
+      await refreshAll()
     } else {
       addLog(result.message, 'error')
     }
@@ -428,7 +490,7 @@ async function handleConfigSubmit(config) {
       currentTaskId.value = config.task_id
 
       showConfigPanel.value = false
-      await fetchState()
+      await refreshAll()
       addLog(`Task config cached locally. Current task_id: ${currentTaskId.value}`, 'info')
     } else {
       addLog(result.message, 'error')
@@ -438,26 +500,21 @@ async function handleConfigSubmit(config) {
   }
 }
 
-function startPolling() {
-  // Polling disabled - using WebSocket for all real-time updates
-}
-
-function stopPolling() {
-  // Polling disabled - using WebSocket for all real-time updates
-}
-
 onMounted(async () => {
   // Initial fetch via HTTP for health check and stats
   await fetchHealth()
   await fetchStats()
-  
-  // Setup WebSocket for real-time state/config/stats/log updates
+
+  // Prefer same-origin realtime transports and keep HTTP polling as fallback.
   setupWebSocket()
-  
-  // Fallback: periodic health check via HTTP when WebSocket is disconnected
+  setupRecorderEventStream()
+
+  // Fallback: periodic health check via HTTP when realtime transports are disconnected.
   healthCheckInterval = setInterval(async () => {
-    if (!wsClient || !wsClient.isConnected()) {
+    const realtimeConnected = (wsClient && wsClient.isConnected()) || sseConnected.value
+    if (!realtimeConnected) {
       await fetchHealth()
+      await fetchState()
       // Also fetch stats via HTTP as fallback when WebSocket is disconnected
       await fetchStats()
     } else {
@@ -468,6 +525,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   cleanupWebSocket()
+  cleanupRecorderEventStream()
   if (healthCheckInterval) {
     clearInterval(healthCheckInterval)
     healthCheckInterval = null

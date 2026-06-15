@@ -17,6 +17,11 @@ namespace panel {
 struct PanelApiOptions {
   std::string config_dir;
   std::string recording_dir;
+  std::string recorder_host;
+  int recorder_rpc_port = 8080;
+  std::string recorder_auth_token_file;
+  int recorder_request_timeout_ms = 1000;
+  bool recorder_proxy_allow_remote_clients = false;
 };
 
 PanelApiOptions make_default_panel_api_options();

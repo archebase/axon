@@ -201,8 +201,14 @@
           />
           <span class="task-id">{{ task.task_id }}</span>
           <span class="task-status">{{ task.status }}</span>
+          <span :class="['policy-status', policyTone(task)]">
+            {{ policyLabel(task) }}
+          </span>
           <span>{{ formatBytes(task.size) }}</span>
           <span>{{ formatDate(task.modified_at) }}</span>
+          <span class="skip-reason" :title="task.skipped_reason || ''">
+            {{ task.skipped_reason || 'none' }}
+          </span>
           <span :class="['sidecar', task.sidecar_exists ? 'ok' : 'missing']">
             {{ task.sidecar_exists ? 'sidecar' : 'no sidecar' }}
           </span>
@@ -494,6 +500,25 @@ function formatDate(value) {
   return date.toLocaleString()
 }
 
+function policyLabel(task) {
+  return task.generation_status && task.generation_status !== 'not_applicable'
+    ? task.generation_status
+    : 'raw'
+}
+
+function policyTone(task) {
+  if (task.skipped_reason || task.generation_status === 'skipped') {
+    return 'skipped'
+  }
+  if (task.generation_status === 'generated' || task.generation_status === 'reused') {
+    return 'filtered'
+  }
+  if (task.policy_dry_run || task.generation_status === 'dry_run') {
+    return 'dry-run'
+  }
+  return 'raw'
+}
+
 function actionLabel(action) {
   const labels = {
     upload: 'Upload',
@@ -607,6 +632,7 @@ button:disabled {
 .category-badge,
 .count-badge,
 .task-status,
+.policy-status,
 .sidecar,
 .diagnostic-severity {
   border-radius: 999px;
@@ -882,7 +908,7 @@ input[type='file'] {
   color: var(--text-primary);
   display: grid;
   gap: 0.7rem;
-  grid-template-columns: 28px minmax(140px, 1fr) 100px 90px 150px 100px;
+  grid-template-columns: 28px minmax(140px, 1fr) 100px 100px 90px 150px minmax(140px, 1fr) 100px;
   padding: 0.75rem;
 }
 
@@ -894,6 +920,28 @@ input[type='file'] {
   background: rgba(7, 51, 140, 0.08);
   color: var(--primary-color);
   text-align: center;
+}
+
+.policy-status.raw {
+  background: rgba(100, 116, 139, 0.12);
+  color: var(--neutral-color);
+}
+
+.policy-status.filtered,
+.policy-status.dry-run {
+  background: rgba(7, 157, 217, 0.12);
+  color: var(--secondary-color);
+}
+
+.policy-status.skipped {
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--highlight-color);
+}
+
+.skip-reason {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
 }
 
 .diagnostics-panel {

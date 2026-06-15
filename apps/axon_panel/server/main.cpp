@@ -17,6 +17,11 @@ void print_usage(const char* program_name) {
             << "\nOptions:\n"
             << "  --port PORT       HTTP server port (default: 8082)\n"
             << "  --rpc PORT        Recorder RPC port (default: panel port - 2)\n"
+            << "  --rpc-host HOST   Recorder RPC host for Panel proxy (default: 127.0.0.1)\n"
+            << "  --rpc-auth-token-file FILE\n"
+            << "                    Recorder HTTP RPC token file read by the Panel proxy\n"
+            << "  --allow-remote-rpc-proxy\n"
+            << "                    Allow non-loopback clients to use the recorder RPC proxy\n"
             << "  --config-dir DIR  Robot config directory (default: AXON_PANEL_CONFIG_DIR or "
                "~/.axon/config)\n"
             << "  --recording-dir DIR\n"
@@ -57,6 +62,20 @@ int main(int argc, char* argv[]) {
         std::cerr << "RPC port must be between 1 and 65535" << std::endl;
         return 1;
       }
+    } else if (arg == "--rpc-host" && i + 1 < argc) {
+      panel_options.recorder_host = argv[++i];
+      if (panel_options.recorder_host.empty()) {
+        std::cerr << "RPC host must not be empty" << std::endl;
+        return 1;
+      }
+    } else if (arg == "--rpc-auth-token-file" && i + 1 < argc) {
+      panel_options.recorder_auth_token_file = argv[++i];
+      if (panel_options.recorder_auth_token_file.empty()) {
+        std::cerr << "RPC auth token file must not be empty" << std::endl;
+        return 1;
+      }
+    } else if (arg == "--allow-remote-rpc-proxy") {
+      panel_options.recorder_proxy_allow_remote_clients = true;
     } else if (arg == "--config-dir" && i + 1 < argc) {
       panel_options.config_dir = argv[++i];
       if (panel_options.config_dir.empty()) {
@@ -70,7 +89,7 @@ int main(int argc, char* argv[]) {
         return 1;
       }
     } else if (arg == "--version") {
-      std::cout << "AxonPanel v0.4.0" << std::endl;
+      std::cout << "AxonPanel v0.5.0" << std::endl;
       return 0;
     } else if (arg == "--help") {
       print_usage(argv[0]);
@@ -91,6 +110,7 @@ int main(int argc, char* argv[]) {
               << " is invalid. Use --rpc to specify a valid port." << std::endl;
     return 1;
   }
+  panel_options.recorder_rpc_port = effective_rpc_port;
 
   httplib::Server svr;
 
@@ -130,7 +150,15 @@ int main(int argc, char* argv[]) {
   EmbeddedAssets::init();
 
   std::cout << "Starting AxonPanel on http://0.0.0.0:" << port << std::endl;
-  std::cout << "Recorder RPC port: " << effective_rpc_port << std::endl;
+  std::cout << "Recorder RPC proxy: http://" << panel_options.recorder_host << ":"
+            << panel_options.recorder_rpc_port << std::endl;
+  if (!panel_options.recorder_auth_token_file.empty()) {
+    std::cout << "Recorder RPC token file: " << panel_options.recorder_auth_token_file << std::endl;
+  }
+  std::cout << "Recorder RPC proxy clients: "
+            << (panel_options.recorder_proxy_allow_remote_clients ? "remote+loopback"
+                                                                  : "loopback only")
+            << std::endl;
   std::cout << "Config directory: " << panel_options.config_dir << std::endl;
   std::cout << "Recording directory: " << panel_options.recording_dir << std::endl;
 

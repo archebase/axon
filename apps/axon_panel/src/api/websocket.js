@@ -7,11 +7,16 @@
 
 const BASE_URL = import.meta.env.VITE_API_BASE_URL || ''
 const WS_URL = import.meta.env.VITE_WS_URL || ''
+const ENABLE_DIRECT_WS = import.meta.env.VITE_ENABLE_DIRECT_WS === 'true'
 
 // Get WebSocket URL based on current page URL or env variable
 function getWebSocketUrl() {
   if (WS_URL) {
     return WS_URL
+  }
+
+  if (!ENABLE_DIRECT_WS) {
+    return ''
   }
 
   // If BASE_URL is set, derive WebSocket URL from it
@@ -50,6 +55,7 @@ function getWebSocketUrl() {
 export class WebSocketClient {
   constructor(options = {}) {
     this.url = options.url || getWebSocketUrl()
+    this.enabled = this.url !== ''
     this.reconnectInterval = options.reconnectInterval || 1000
     this.maxReconnectInterval = options.maxReconnectInterval || 30000
     this.reconnectMultiplier = options.reconnectMultiplier || 1.5
@@ -85,6 +91,10 @@ export class WebSocketClient {
    * Connect to WebSocket server
    */
   connect() {
+    if (!this.enabled) {
+      return
+    }
+
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
       return
     }
@@ -431,6 +441,13 @@ export class WebSocketClient {
    */
   isConnected() {
     return this.ws && this.ws.readyState === WebSocket.OPEN
+  }
+
+  /**
+   * Check if WebSocket transport is configured
+   */
+  isEnabled() {
+    return this.enabled
   }
 
   /**
