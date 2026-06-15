@@ -8,9 +8,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "httplib.h"
 #include "nlohmann/json.hpp"
@@ -32,6 +34,46 @@ json parse_json_response(const httplib::Result& response) {
   }
   return json::parse(response->body);
 }
+
+class RunningServer {
+public:
+  httplib::Server server;
+  int port = 0;
+
+  RunningServer() = default;
+  RunningServer(const RunningServer&) = delete;
+  RunningServer& operator=(const RunningServer&) = delete;
+
+  ~RunningServer() {
+    stop();
+  }
+
+  void start() {
+    port = server.bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port, 0);
+    thread_ = std::thread([this]() {
+      server.listen_after_bind();
+    });
+  }
+
+  void stop() {
+    server.stop();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  httplib::Client client() const {
+    httplib::Client client("127.0.0.1", port);
+    client.set_connection_timeout(2, 0);
+    client.set_read_timeout(2, 0);
+    client.set_write_timeout(2, 0);
+    return client;
+  }
+
+private:
+  std::thread thread_;
+};
 
 class PanelApiTest : public ::testing::Test {
 protected:
@@ -216,7 +258,34 @@ TEST_F(PanelApiTest, ScanAndInjectionToggleUseIsolatedHomeCache) {
 TEST_F(PanelApiTest, TaskBatchOperationsRequireDiscoveredTaskIds) {
   write_file(recording_dir_ / "a" / "task.mcap", "mcap-a");
   write_file(recording_dir_ / "b" / "task.mcap", "mcap-b");
-  write_file(recording_dir_ / "a" / "task.json", "{}");
+  write_file(
+    recording_dir_ / "a" / "task.json",
+    R"JSON({
+  "upload_policy": {
+    "artifact_type": "filtered_mcap",
+    "generation_status": "skipped",
+    "skipped_reason": "skipped_empty_filter_result",
+    "filter_hash": "sha256:panel-policy",
+    "policy_dry_run": false,
+    "actual_topics": []
+  }
+})JSON"
+  );
+  write_file(
+    recording_dir_ / ".panel_tasks.json",
+    R"JSON({
+  "b/task.mcap": {
+    "status": "reviewed",
+    "upload_policy": {
+      "artifact_type": "raw_mcap",
+      "generation_status": "dry_run",
+      "rule_name": "inspect-only",
+      "policy_dry_run": true,
+      "actual_topics": ["/imu/data"]
+    }
+  }
+})JSON"
+  );
 
   auto tasks_response = client().Get("/api/panel/tasks");
   ASSERT_TRUE(tasks_response);
@@ -230,6 +299,32 @@ TEST_F(PanelApiTest, TaskBatchOperationsRequireDiscoveredTaskIds) {
   }
   EXPECT_TRUE(task_ids.count("a/task.mcap") > 0);
   EXPECT_TRUE(task_ids.count("b/task.mcap") > 0);
+  bool upload_policy_metadata_found = false;
+  bool panel_state_policy_metadata_found = false;
+  for (const auto& task : tasks_body["tasks"]) {
+    if (task.value("task_id", "") == "a/task.mcap") {
+      upload_policy_metadata_found = true;
+      EXPECT_EQ(task.value("generation_status", ""), "skipped");
+      EXPECT_EQ(task.value("skipped_reason", ""), "skipped_empty_filter_result");
+      EXPECT_EQ(task.value("filter_hash", ""), "sha256:panel-policy");
+      ASSERT_TRUE(task.contains("upload_policy"));
+      EXPECT_EQ(task["upload_policy"].value("artifact_type", ""), "filtered_mcap");
+    }
+    if (task.value("task_id", "") == "b/task.mcap") {
+      panel_state_policy_metadata_found = true;
+      EXPECT_EQ(task.value("status", ""), "reviewed");
+      EXPECT_EQ(task.value("generation_status", ""), "dry_run");
+      EXPECT_EQ(task.value("rule_name", ""), "inspect-only");
+      EXPECT_TRUE(task.value("policy_dry_run", false));
+      ASSERT_TRUE(task.contains("actual_topics"));
+      ASSERT_EQ(task["actual_topics"].size(), 1);
+      EXPECT_EQ(task["actual_topics"][0].get<std::string>(), "/imu/data");
+      ASSERT_TRUE(task.contains("upload_policy"));
+      EXPECT_EQ(task["upload_policy"].value("artifact_type", ""), "raw_mcap");
+    }
+  }
+  EXPECT_TRUE(upload_policy_metadata_found);
+  EXPECT_TRUE(panel_state_policy_metadata_found);
 
   json invalid_body = {{"action", "queue_upload"}, {"task_ids", json::array({"missing.mcap"})}};
   auto invalid_response =
@@ -277,6 +372,166 @@ TEST_F(PanelApiTest, LoggingLevelValidationPersistsPanelPreference) {
   ASSERT_EQ(logging_response->status, 200);
   json logging = parse_json_response(logging_response);
   EXPECT_EQ(logging["logging"].value("level", ""), "debug");
+}
+
+TEST(PanelApiProxyTest, ProxiesRecorderRpcWithBearerTokenFromFile) {
+  const fs::path test_root =
+    fs::temp_directory_path() /
+    ("axon_panel_proxy_test_" +
+     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const fs::path config_dir = test_root / "config";
+  const fs::path recording_dir = test_root / "recordings";
+  const fs::path token_file = test_root / "recorder_http.token";
+  fs::create_directories(config_dir);
+  fs::create_directories(recording_dir);
+  fs::create_directories(token_file.parent_path());
+  {
+    std::ofstream token(token_file, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(token);
+    token << "panel-secret\n";
+  }
+
+  std::mutex observed_mutex;
+  std::string observed_get_auth;
+  std::string observed_post_auth;
+  std::string observed_post_body;
+
+  RunningServer recorder;
+  recorder.server.Get("/rpc/state", [&](const httplib::Request& req, httplib::Response& res) {
+    {
+      std::lock_guard<std::mutex> lock(observed_mutex);
+      observed_get_auth = req.get_header_value("Authorization");
+    }
+    res.set_content(
+      json{{"success", true}, {"message", "state ok"}, {"data", {{"state", "idle"}}}}.dump(),
+      "application/json"
+    );
+  });
+  recorder.server.Post("/rpc/config", [&](const httplib::Request& req, httplib::Response& res) {
+    {
+      std::lock_guard<std::mutex> lock(observed_mutex);
+      observed_post_auth = req.get_header_value("Authorization");
+      observed_post_body = req.body;
+    }
+    res.set_content(
+      json{{"success", true}, {"message", "config ok"}, {"data", json::object()}}.dump(),
+      "application/json"
+    );
+  });
+  recorder.start();
+
+  PanelApiOptions options;
+  options.config_dir = config_dir.string();
+  options.recording_dir = recording_dir.string();
+  options.recorder_host = "127.0.0.1";
+  options.recorder_rpc_port = recorder.port;
+  options.recorder_auth_token_file = token_file.string();
+
+  RunningServer panel;
+  register_panel_api(panel.server, options);
+  panel.start();
+
+  auto get_response = panel.client().Get("/rpc/state");
+  ASSERT_TRUE(get_response);
+  ASSERT_EQ(get_response->status, 200);
+  json get_body = parse_json_response(get_response);
+  EXPECT_TRUE(get_body.value("success", false));
+  EXPECT_EQ(get_body["data"].value("state", ""), "idle");
+
+  const json config_request = {{"task_config", {{"task_id", "task-1"}}}};
+  auto post_response =
+    panel.client().Post("/rpc/config", config_request.dump(), "application/json");
+  ASSERT_TRUE(post_response);
+  ASSERT_EQ(post_response->status, 200);
+  json post_body = parse_json_response(post_response);
+  EXPECT_TRUE(post_body.value("success", false));
+  EXPECT_EQ(post_body.value("message", ""), "config ok");
+
+  {
+    std::lock_guard<std::mutex> lock(observed_mutex);
+    EXPECT_EQ(observed_get_auth, "Bearer panel-secret");
+    EXPECT_EQ(observed_post_auth, "Bearer panel-secret");
+    EXPECT_EQ(json::parse(observed_post_body), config_request);
+  }
+
+  panel.stop();
+  recorder.stop();
+  fs::remove_all(test_root);
+}
+
+TEST(PanelApiProxyTest, RecorderEventStreamProxiesStateAndStatsWithBearerToken) {
+  const fs::path test_root =
+    fs::temp_directory_path() /
+    ("axon_panel_sse_test_" +
+     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const fs::path config_dir = test_root / "config";
+  const fs::path recording_dir = test_root / "recordings";
+  const fs::path token_file = test_root / "recorder_http.token";
+  fs::create_directories(config_dir);
+  fs::create_directories(recording_dir);
+  fs::create_directories(token_file.parent_path());
+  {
+    std::ofstream token(token_file, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(token);
+    token << "sse-secret\n";
+  }
+
+  std::mutex observed_mutex;
+  std::vector<std::string> observed_auth_headers;
+
+  RunningServer recorder;
+  recorder.server.Get("/rpc/state", [&](const httplib::Request& req, httplib::Response& res) {
+    {
+      std::lock_guard<std::mutex> lock(observed_mutex);
+      observed_auth_headers.push_back(req.get_header_value("Authorization"));
+    }
+    res.set_content(
+      json{{"success", true}, {"message", "state ok"}, {"data", {{"state", "idle"}}}}.dump(),
+      "application/json"
+    );
+  });
+  recorder.server.Get("/rpc/stats", [&](const httplib::Request& req, httplib::Response& res) {
+    {
+      std::lock_guard<std::mutex> lock(observed_mutex);
+      observed_auth_headers.push_back(req.get_header_value("Authorization"));
+    }
+    res.set_content(
+      json{{"success", true}, {"message", "stats ok"}, {"data", {{"messages_received", 7}}}}.dump(),
+      "application/json"
+    );
+  });
+  recorder.start();
+
+  PanelApiOptions options;
+  options.config_dir = config_dir.string();
+  options.recording_dir = recording_dir.string();
+  options.recorder_host = "127.0.0.1";
+  options.recorder_rpc_port = recorder.port;
+  options.recorder_auth_token_file = token_file.string();
+
+  RunningServer panel;
+  register_panel_api(panel.server, options);
+  panel.start();
+
+  auto response = panel.client().Get("/api/panel/recorder/events?once=true");
+  ASSERT_TRUE(response);
+  ASSERT_EQ(response->status, 200);
+  EXPECT_NE(response->body.find("event: hello\n"), std::string::npos);
+  EXPECT_NE(response->body.find("event: state\n"), std::string::npos);
+  EXPECT_NE(response->body.find("\"state\":\"idle\""), std::string::npos);
+  EXPECT_NE(response->body.find("event: stats\n"), std::string::npos);
+  EXPECT_NE(response->body.find("\"messages_received\":7"), std::string::npos);
+
+  {
+    std::lock_guard<std::mutex> lock(observed_mutex);
+    ASSERT_EQ(observed_auth_headers.size(), 2);
+    EXPECT_EQ(observed_auth_headers[0], "Bearer sse-secret");
+    EXPECT_EQ(observed_auth_headers[1], "Bearer sse-secret");
+  }
+
+  panel.stop();
+  recorder.stop();
+  fs::remove_all(test_root);
 }
 
 }  // namespace test

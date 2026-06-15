@@ -7,7 +7,7 @@
       class="mode-select"
       title="Select RPC mode"
     >
-      <option value="ws">WebSocket</option>
+      <option value="ws" :disabled="!wsAvailable">WebSocket</option>
       <option value="http">HTTP</option>
     </select>
   </div>
@@ -17,7 +17,11 @@
 defineProps({
   modelValue: {
     type: String,
-    default: 'ws'
+    default: 'http'
+  },
+  wsAvailable: {
+    type: Boolean,
+    default: false
   }
 })
 
