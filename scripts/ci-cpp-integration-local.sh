@@ -16,6 +16,11 @@
 # Prerequisites:
 #   - Docker (for MinIO)
 #   - AWS SDK for C++ installed
+#
+# Environment:
+#   AXON_UPLOADER_BUILD_DIR  Build directory for the uploader workflow (default: build)
+#   AXON_UPLOADER_CMAKE_EXTRA_ARGS
+#       Extra CMake arguments forwarded to `make build-uploader`
 # =============================================================================
 
 set -e
@@ -37,6 +42,8 @@ MINIO_ACCESS_KEY="minioadmin"
 MINIO_SECRET_KEY="minioadmin"
 MINIO_PORT=9000
 MINIO_CONSOLE_PORT=9001
+UPLOADER_BUILD_DIR="${AXON_UPLOADER_BUILD_DIR:-build}"
+UPLOADER_CMAKE_EXTRA_ARGS="${AXON_UPLOADER_CMAKE_EXTRA_ARGS:-}"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -74,6 +81,10 @@ echo -e "${BLUE}=============================================${NC}"
 echo ""
 echo -e "Coverage: ${YELLOW}${RUN_COVERAGE}${NC}"
 echo -e "Start MinIO: ${YELLOW}${START_MINIO}${NC}"
+echo -e "Uploader build dir: ${YELLOW}${UPLOADER_BUILD_DIR}${NC}"
+if [ -n "${UPLOADER_CMAKE_EXTRA_ARGS}" ]; then
+    echo -e "Uploader CMake extra args: ${YELLOW}${UPLOADER_CMAKE_EXTRA_ARGS}${NC}"
+fi
 echo ""
 
 # Detect lcov version for compatibility flags
@@ -148,6 +159,8 @@ if [ "$RUN_COVERAGE" = true ]; then
 fi
 
 make build-uploader BUILD_TYPE=${BUILD_TYPE} \
+    BUILD_DIR="${UPLOADER_BUILD_DIR}" \
+    CMAKE_EXTRA_ARGS="${UPLOADER_CMAKE_EXTRA_ARGS}" \
     ${RUN_COVERAGE:+AXON_ENABLE_COVERAGE=ON}
 
 echo ""
@@ -157,7 +170,7 @@ echo ""
 # =============================================================================
 echo -e "${YELLOW}Step 3: Running integration tests...${NC}"
 
-cd "${PROJECT_ROOT}/build/axon_uploader"
+cd "${PROJECT_ROOT}/${UPLOADER_BUILD_DIR}/axon_uploader"
 
 # Set environment for MinIO
 export AWS_ACCESS_KEY_ID=${MINIO_ACCESS_KEY}

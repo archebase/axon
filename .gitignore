@@ -98,6 +98,7 @@ CMakeFiles/
 cmake_install.cmake
 
 # C++ library build directories (not ROS packages)
+build-codex-*/
 core/build*/
 core/*/build/
 
