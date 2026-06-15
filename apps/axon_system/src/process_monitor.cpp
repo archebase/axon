@@ -99,6 +99,72 @@ bool read_file(const fs::path& path, std::string* content) {
   return true;
 }
 
+std::string trim_copy(std::string value) {
+  const auto is_space = [](unsigned char c) {
+    return std::isspace(c) != 0;
+  };
+  value.erase(value.begin(), std::find_if_not(value.begin(), value.end(), is_space));
+  value.erase(std::find_if_not(value.rbegin(), value.rend(), is_space).base(), value.end());
+  return value;
+}
+
+std::string path_string(const fs::path& path) {
+  return path.lexically_normal().string();
+}
+
+std::string resolve_probe_auth_token(
+  const ProcessHttpProbeConfig& rpc, nlohmann::json* auth, std::string* error
+) {
+  if (auth != nullptr) {
+    *auth = {
+      {"configured", false},
+      {"loaded", false},
+    };
+  }
+
+  const std::string inline_token = trim_copy(rpc.auth_token);
+  const bool has_inline_token = !inline_token.empty();
+  const bool has_token_file = !rpc.auth_token_file.empty();
+  if (!has_inline_token && !has_token_file) {
+    return "";
+  }
+
+  if (auth != nullptr) {
+    (*auth)["configured"] = true;
+  }
+
+  if (has_token_file) {
+    if (auth != nullptr) {
+      (*auth)["source"] = "token_file";
+      (*auth)["token_file"] = path_string(rpc.auth_token_file);
+    }
+    std::string content;
+    if (!read_file(rpc.auth_token_file, &content)) {
+      if (error != nullptr) {
+        *error = "failed to read health probe auth token file: " + path_string(rpc.auth_token_file);
+      }
+      return "";
+    }
+    const std::string token = trim_copy(content);
+    if (token.empty()) {
+      if (error != nullptr) {
+        *error = "health probe auth token file is empty: " + path_string(rpc.auth_token_file);
+      }
+      return "";
+    }
+    if (auth != nullptr) {
+      (*auth)["loaded"] = true;
+    }
+    return token;
+  }
+
+  if (auth != nullptr) {
+    (*auth)["source"] = "inline";
+    (*auth)["loaded"] = true;
+  }
+  return inline_token;
+}
+
 }  // namespace
 
 ProcessMonitor::ProcessMonitor(ProcessMonitorOptions options)
@@ -501,6 +567,16 @@ nlohmann::json ProcessMonitor::probe_health(const ProcessTargetConfig& target) c
     return health;
   }
 
+  nlohmann::json auth;
+  std::string auth_error;
+  const std::string auth_token = resolve_probe_auth_token(*target.rpc, &auth, &auth_error);
+  if (!auth.empty()) {
+    health["auth"] = auth;
+  }
+  if (!auth_error.empty()) {
+    health["auth"]["error"] = auth_error;
+  }
+
   try {
     boost::asio::io_context io_context;
     tcp::resolver resolver(io_context);
@@ -512,6 +588,9 @@ nlohmann::json ProcessMonitor::probe_health(const ProcessTargetConfig& target) c
     http::request<http::empty_body> request{http::verb::get, url.target, 11};
     request.set(http::field::host, url.host);
     request.set(http::field::user_agent, "axon-system");
+    if (!auth_token.empty()) {
+      request.set(http::field::authorization, "Bearer " + auth_token);
+    }
     http::write(stream, request);
 
     beast::flat_buffer buffer;
@@ -540,8 +619,14 @@ nlohmann::json ProcessMonitor::probe_health(const ProcessTargetConfig& target) c
             health["error"] = body.value("message", "health probe RPC success false");
           }
         }
-        if (body.contains("data") && body["data"].is_object() && body["data"].contains("state")) {
-          health["state"] = body["data"]["state"];
+        if (body.contains("data") && body["data"].is_object()) {
+          const auto& data = body["data"];
+          if (data.contains("state")) {
+            health["state"] = data["state"];
+          }
+          if (data.contains("writer_health")) {
+            health["writer_health"] = data["writer_health"];
+          }
         }
       }
     } catch (const nlohmann::json::exception&) {
@@ -684,7 +769,7 @@ std::vector<ProcessTargetConfig> default_process_targets() {
       {},
       {"/var/lib/axon/agent/*_recorder.pid"},
       {},
-      ProcessHttpProbeConfig{"http", "http://127.0.0.1:8080/rpc/state", 350},
+      ProcessHttpProbeConfig{"http", "http://127.0.0.1:8080/rpc/status", 350, "", {}},
     },
     {
       "transfer",

@@ -109,7 +109,9 @@ int main() {
       {"recorder", "axon-recorder", {}, {}, {}, std::nullopt},
     };
     bad_alert_options.alert_options.state_dir = bad_alert_options.state_dir;
-    bad_alert_options.alert_options.sinks = {{"log", {}}};
+    axon::system::AlertSinkConfig bad_alert_sink;
+    bad_alert_sink.type = "log";
+    bad_alert_options.alert_options.sinks = {bad_alert_sink};
     bad_alert_options.alert_options.rules = {
       {"bad_memory_available", "warning", "memory.available", "eq", 1.0, {}, "", "", 0},
     };

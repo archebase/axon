@@ -19,6 +19,57 @@ namespace {
 
 constexpr std::size_t kMaxRecentEvents = 50;
 
+bool extract_numeric_json_path(const nlohmann::json& root, const std::string& path, double* value) {
+  if (value == nullptr || path.empty()) {
+    return false;
+  }
+
+  const nlohmann::json* current = &root;
+  std::size_t offset = 0;
+  while (offset < path.size()) {
+    const auto dot = path.find('.', offset);
+    const auto key = path.substr(offset, dot == std::string::npos ? dot : dot - offset);
+    if (key.empty() || !current->is_object() || !current->contains(key)) {
+      return false;
+    }
+    current = &current->at(key);
+    if (dot == std::string::npos) {
+      break;
+    }
+    offset = dot + 1;
+  }
+
+  if (!current->is_number()) {
+    return false;
+  }
+  *value = current->get<double>();
+  return true;
+}
+
+bool extract_process_metric_value(
+  const nlohmann::json& snapshot, const std::string& metric, double* value
+) {
+  constexpr const char* kPrefix = "process.";
+  if (metric.rfind(kPrefix, 0) != 0) {
+    return false;
+  }
+
+  const std::string remainder = metric.substr(std::string(kPrefix).size());
+  const auto dot = remainder.find('.');
+  if (dot == std::string::npos || dot == 0 || dot + 1 >= remainder.size()) {
+    return false;
+  }
+
+  const auto process_id = remainder.substr(0, dot);
+  const auto path = remainder.substr(dot + 1);
+  const auto processes_it = snapshot.find("processes");
+  if (processes_it == snapshot.end() || !processes_it->is_object() ||
+      !processes_it->contains(process_id)) {
+    return false;
+  }
+  return extract_numeric_json_path(processes_it->at(process_id), path, value);
+}
+
 }  // namespace
 
 AlertEvaluator::AlertEvaluator(AlertEvaluatorOptions options)
@@ -327,6 +378,9 @@ bool AlertEvaluator::extract_metric_value(
       }
     }
   }
+  if (rule.metric.rfind("process.", 0) == 0) {
+    return extract_process_metric_value(snapshot, rule.metric, value);
+  }
   return false;
 }
 
@@ -355,6 +409,87 @@ std::string AlertEvaluator::host_name() {
 std::vector<AlertRuleConfig> default_alert_rules() {
   return {
     {"memory_high", "warning", "memory.used_percent", "gt", 90.0, {}, "", "", 120},
+    {"recorder_writer_topic_queue_pressure",
+     "warning",
+     "process.recorder.health.writer_health.queue_pressure.max_utilization_percent",
+     "ge",
+     80.0,
+     {},
+     "",
+     "",
+     60},
+    {"recorder_writer_topic_queue_critical",
+     "critical",
+     "process.recorder.health.writer_health.queue_pressure.max_utilization_percent",
+     "ge",
+     95.0,
+     {},
+     "",
+     "",
+     30},
+    {"recorder_writer_batch_queue_pressure",
+     "warning",
+     "process.recorder.health.writer_health.writer_queue.utilization_percent",
+     "ge",
+     80.0,
+     {},
+     "",
+     "",
+     60},
+    {"recorder_writer_batch_queue_critical",
+     "critical",
+     "process.recorder.health.writer_health.writer_queue.utilization_percent",
+     "ge",
+     95.0,
+     {},
+     "",
+     "",
+     30},
+    {"recorder_writer_drop_rate",
+     "warning",
+     "process.recorder.health.writer_health.drops.drop_rate_per_sec",
+     "gt",
+     0.0,
+     {},
+     "",
+     "",
+     60},
+    {"recorder_writer_drop_ratio_critical",
+     "critical",
+     "process.recorder.health.writer_health.drops.drop_ratio",
+     "ge",
+     0.01,
+     {},
+     "",
+     "",
+     60},
+    {"recorder_writer_queue_overflow_critical",
+     "critical",
+     "process.recorder.health.writer_health.writer_queue.queue_overflows",
+     "gt",
+     0.0,
+     {},
+     "",
+     "",
+     30},
+    {"recorder_writer_stall",
+     "warning",
+     "process.recorder.health.writer_health.writer_stall.max_write_duration_ms",
+     "ge",
+     1000.0,
+     {},
+     "",
+     "",
+     60},
+    {"recorder_writer_stall_critical",
+     "critical",
+     "process.recorder.health.writer_health.writer_stall.max_write_duration_ms",
+     "ge",
+     5000.0,
+     {},
+     "",
+     "",
+     30},
     {"recorder_unavailable", "critical", "", "", 0.0, {}, "recorder", "unavailable", 10},
     {"transfer_unavailable", "warning", "", "", 0.0, {}, "transfer", "unavailable", 10},
   };

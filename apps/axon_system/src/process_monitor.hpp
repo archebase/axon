@@ -22,6 +22,8 @@ struct ProcessHttpProbeConfig {
   std::string type;
   std::string url;
   int timeout_ms = 350;
+  std::string auth_token;
+  std::filesystem::path auth_token_file;
 };
 
 struct ProcessTargetConfig {

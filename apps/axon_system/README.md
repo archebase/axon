@@ -36,6 +36,34 @@ as unavailable and moves `/health` to `degraded`; keep `/axon` on production
 recorders, and adjust `disk_paths` on development machines where that mount does
 not exist.
 
+The default config includes warning and critical alerts for
+`disk.available_bytes` on `labels.path_id: recording_data`. `recording_data`
+should point at the filesystem that contains recorder MCAP output and transfer
+backlog staging; update the path when robot templates use a different
+`dataset.path` or transfer `scanner.data_dir`. Treat warning alerts as capacity
+planning signals: check upload backlog, confirm cleanup policy, and schedule
+space reclamation. Treat critical alerts as an active recording risk: stop
+nonessential recording work and remove or move already uploaded artifacts before
+the recorder disk hard limit refuses new tasks or pauses writes. Recorder
+`disk_usage` status remains local to recorder RPC state; `axon-system` emits
+filesystem-level disk alerts from its resource collector so operators still get
+host capacity signals when recorder is unavailable.
+
+The recorder process probe polls `/rpc/status` by default and mirrors recorder
+`writer_health` into `/rpc/processes` under
+`processes.recorder.health.writer_health`. Alert rules can read process health
+values with `process.<id>.<json.path>` metrics; the default config includes
+warning rules for topic queue pressure, writer batch queue pressure, drop rate,
+and max writer stall duration, plus critical rules for 95% queue pressure,
+drop ratio at or above 1%, writer queue overflow, and 5 second writer stalls.
+The default recorder probe reads
+`/var/lib/axon/secrets/recorder_http.token` and sends it as a Bearer token when
+present, matching the packaged recorder HTTP profile. If the configured token
+file is missing or empty, `/rpc/processes` reports `health.auth.loaded: false`
+and an `health.auth.error` without exposing token content, then still attempts
+the HTTP probe without credentials for development compatibility. These alerts
+are passive only and do not pause, stop, or change recorder queue behavior.
+
 By default, `axon-system` loads `/etc/axon/system.yaml` when it exists. CLI
 arguments such as `--host`, `--port`, and `--state-dir` override the config
 file.
