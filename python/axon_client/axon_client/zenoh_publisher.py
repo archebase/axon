@@ -16,6 +16,11 @@ from typing import Any, Dict, Optional
 
 from .models import RecorderState, Statistics, TaskConfig
 
+try:
+    import zenoh
+except ImportError:  # pragma: no cover - exercised through start()
+    zenoh = None
+
 
 @dataclass
 class ZenohConfig:
@@ -75,9 +80,10 @@ class ZenohStatusPublisher:
         Raises:
             Exception: If Zenoh connection fails
         """
-        try:
-            import zenoh
+        if zenoh is None:
+            return False
 
+        try:
             zenoh_config = zenoh.Config()
             if self.config.locator:
                 zenoh_config.connect(self.config.locator)
@@ -88,9 +94,6 @@ class ZenohStatusPublisher:
             self._running = True
             return True
 
-        except ImportError:
-            # zenoh not installed - silently disable
-            return False
         except Exception as e:
             raise RuntimeError(f"Failed to connect to Zenoh: {e}") from e
 

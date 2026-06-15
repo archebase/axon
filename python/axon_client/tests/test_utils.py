@@ -40,7 +40,7 @@ class TestBuildBaseUrl:
     def test_trailing_slash_removed(self):
         """Test that trailing slash is removed."""
         url = build_base_url("example.com/", 8080)
-        assert url == "http://example.com"  # No trailing slash
+        assert url == "http://example.com:8080"
 
     def test_ipv4_localhost(self):
         """Test with IPv4 address."""

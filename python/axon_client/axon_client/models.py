@@ -14,6 +14,8 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
+from .exceptions import RpcError
+
 
 class RecorderState(Enum):
     """Recorder state matching RecorderState enum in state_machine.hpp"""
@@ -168,21 +170,30 @@ class RpcResponse:
     message: str
     data: Dict[str, Any] = field(default_factory=dict)
     state: Optional[RecorderState] = None
+    error_code: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "RpcResponse":
         """Create from dictionary (JSON deserialization)"""
-        state_str = data.get("data", {}).get("state")
+        payload = data.get("data") or {}
+        state_str = payload.get("state")
         state = RecorderState.from_string(state_str) if state_str else None
 
         return cls(
             success=data.get("success", False),
             message=data.get("message", ""),
-            data=data.get("data", {}),
+            data=payload,
             state=state,
+            error_code=data.get("error_code"),
         )
 
     def raise_for_error(self) -> None:
         """Raise an exception if success is False"""
         if not self.success:
-            raise RpcError(self.message, self.state.value if self.state else None, self.data)
+            raise RpcError(
+                self.message,
+                self.state.value if self.state else None,
+                self.data,
+                error_code=self.error_code,
+                details=self.data,
+            )

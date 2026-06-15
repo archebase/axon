@@ -89,9 +89,10 @@ class TestCalculateDelay:
             )
             delays.append(delay)
 
-        # With 10% jitter, delay should be in [1.8, 2.2]
-        assert min(delays) >= 1.7  # Allow some margin
-        assert max(delays) <= 2.3
+        # attempt=1 applies exponential backoff first: 2.0 * 2^1 = 4.0.
+        # With 10% jitter, delay should stay close to [3.6, 4.4].
+        assert min(delays) >= 3.4  # Allow some margin
+        assert max(delays) <= 4.6
 
     def test_different_exponential_base(self):
         """Test exponential backoff with different base."""

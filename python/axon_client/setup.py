@@ -12,7 +12,7 @@ long_description = (this_directory / "README.md").read_text(encoding="utf-8")
 
 setup(
     name="axon-client",
-    version="0.4.0",
+    version="0.5.0",
     author="ArcheBase",
     author_email="info@archebase.com",
     description="Python HTTP client for Axon recorder",
@@ -44,7 +44,6 @@ setup(
             "pytest-asyncio>=0.21.0",
             "pytest-cov>=4.1.0",
             "responses>=0.23.0",
-            "aioresponses>=0.7.0",
             "black>=23.0.0",
             "mypy>=1.5.0",
             "flake8>=6.1.0",
