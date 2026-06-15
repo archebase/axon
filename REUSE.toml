@@ -154,6 +154,11 @@ SPDX-FileCopyrightText = "NO-COPYRIGHT"
 SPDX-License-Identifier = "NO-COPYRIGHT"
 
 [[annotations]]
+path = "build-codex-*/**"
+SPDX-FileCopyrightText = "NO-COPYRIGHT"
+SPDX-License-Identifier = "NO-COPYRIGHT"
+
+[[annotations]]
 path = "*.o"
 SPDX-FileCopyrightText = "NO-COPYRIGHT"
 SPDX-License-Identifier = "NO-COPYRIGHT"

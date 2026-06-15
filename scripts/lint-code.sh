@@ -78,6 +78,7 @@ CPPCHECK_ARGS=(
     "--suppress=unassignedVariable"        # Structured bindings: for (const auto& [key, value])
     "--suppress=stlIfStrFind"              # string::find() for prefix check is intentional
     "--suppress=stlFindInsert"             # map insertion without prior search is fine
+    "--suppress=ctuOneDefinitionRuleViolation" # Plugin DSOs intentionally repeat C ABI structs
     "--error-exitcode=1"
     "-I${PROJECT_ROOT}/core/axon_mcap/include"
     "-I${PROJECT_ROOT}/core/axon_uploader/include"
