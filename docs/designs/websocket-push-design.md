@@ -403,12 +403,12 @@ const pendingRequests = new Map()
 async function sendCommand(action, params = {}) {
   return new Promise((resolve, reject) => {
     const requestId = `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
-    
+
     const timeoutId = setTimeout(() => {
       pendingRequests.delete(requestId)
       reject(new Error('Command timeout'))
     }, 5000)
-    
+
     pendingRequests.set(requestId, { resolve, reject, timeoutId })
     ws.send(JSON.stringify({ action, request_id: requestId, ...params }))
   })
@@ -442,11 +442,11 @@ ws.onopen = () => {
   // Send multiple concurrent commands
   sendCommand('get_state')
     .then(state => console.log('State:', state))
-  
+
   sendCommand('begin', { task_id: 'task_123' })
     .then(result => console.log('Begin result:', result))
     .catch(error => console.error('Begin failed:', error))
-  
+
   sendCommand('get_stats')
     .then(stats => console.log('Stats:', stats))
 }
@@ -753,18 +753,18 @@ public:
   bool allow_message(const std::string& client_id) {
     auto now = std::chrono::steady_clock::now();
     auto& client = clients_[client_id];
-    
+
     // Check per-second limit
     if (client.message_count >= max_per_second_) {
       return false;
     }
-    
+
     // Reset counter every second
     if (now - client.last_reset > 1s) {
       client.message_count = 0;
       client.last_reset = now;
     }
-    
+
     client.message_count++;
     return true;
   }
@@ -1149,17 +1149,17 @@ VITE_WS_RECONNECT_DELAY=1000
 
 ## Security Considerations
 
-### Current Scope (v0.3.0)
+### Current Scope (v0.5.0)
 
 1. **Same-Origin Policy**: WebSocket inherits HTTP CORS settings
-2. **Local Network Only**: Default bind to localhost
-3. **No Authentication**: Follows HTTP RPC API model
+2. **Local Control Plane**: Packaged deployments use loopback recorder RPC plus Panel/agent proxies by default
+3. **Token Authentication**: Local WebSocket RPC/event handshakes validate the configured opaque recorder token when `http_server.auth_token` or `http_server.auth_token_file` is set
+4. **Browser Limitation**: Direct browser WebSocket remains opt-in because browser clients cannot attach custom handshake headers; same-origin Panel HTTP/SSE proxies are the default authenticated path
 
-### Future Enhancements (v0.5.0+)
+### Future Enhancements (v0.5.x+)
 
-1. **Token-Based Auth**: Validate JWT in WebSocket handshake
-2. **Rate Limiting**: Limit message frequency per client
-3. **TLS Support**: `wss://` for encrypted connections
+1. **Rate Limiting**: Limit message frequency per client
+2. **TLS Support**: Native recorder `wss://` for encrypted connections when deployment requirements justify certificate management
 
 ## Performance Targets
 
