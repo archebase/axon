@@ -15,6 +15,10 @@
 #include "http_server.hpp"
 #include "keystone_action_sync.hpp"
 
+#ifndef AXON_AGENT_VERSION
+#define AXON_AGENT_VERSION "0.5.0"
+#endif
+
 namespace {
 
 volatile std::sig_atomic_t g_should_exit = 0;
@@ -59,6 +63,7 @@ void print_usage() {
     << "  --keystone-ws-url <url>       Optional Keystone ws:// notification URL\n"
     << "  --action-poll-interval-sec <n>       Keystone pending poll interval (default: 5)\n"
     << "  --action-catalog-sync-interval-sec <n>  Catalog sync interval (default: 60)\n"
+    << "  --version                    Show version information\n"
     << "  --help                        Show this help\n";
 }
 
@@ -67,6 +72,10 @@ void print_usage() {
 int main(int argc, char** argv) {
   if (has_flag(argc, argv, "--help")) {
     print_usage();
+    return 0;
+  }
+  if (has_flag(argc, argv, "--version")) {
+    std::cout << "axon-agent version " << AXON_AGENT_VERSION << std::endl;
     return 0;
   }
 
