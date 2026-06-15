@@ -378,6 +378,7 @@ docker run --rm \
     -v "${PROJECT_ROOT}:/axon:rw" \
     -e ROS_DISTRO="${ROS_DISTRO}" \
     -e DISTRO="${UBUNTU_DISTRO}" \
+    -e OUTPUT_SUFFIX="${OUTPUT_SUFFIX:-}" \
     -e VERSION="${VERSION}" \
     -w /axon \
     "$IMAGE_NAME" \

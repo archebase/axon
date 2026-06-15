@@ -20,6 +20,8 @@ set -e
 # Environment:
 #   DISTRO - Ubuntu codename (focal|jammy|noble). Default: jammy
 #   OUTPUT_SUFFIX - Optional suffix for output directory
+#   AXON_PACKAGE_BUILD_BASE - Optional base directory for build artifacts
+#   AXON_PACKAGE_OUTPUT_BASE - Optional base directory for .deb output
 # =============================================================================
 
 # Detect if running in Docker (check for /axon directory with CMakeLists.txt)
@@ -43,8 +45,12 @@ fi
 # Always set PACKAGE_DIR relative to PROJECT_ROOT
 PACKAGE_DIR="${PROJECT_ROOT}/packaging/deb"
 DISTRO="${DISTRO:-jammy}"
-OUTPUT_DIR="${PACKAGE_DIR}/output/${DISTRO}"
-BUILD_DIR="${PACKAGE_DIR}/build/${DISTRO}"
+OUTPUT_SUFFIX="${OUTPUT_SUFFIX:-}"
+OUTPUT_VARIANT="${DISTRO}${OUTPUT_SUFFIX:+-${OUTPUT_SUFFIX}}"
+BUILD_BASE="${AXON_PACKAGE_BUILD_BASE:-${PACKAGE_DIR}/build}"
+OUTPUT_BASE="${AXON_PACKAGE_OUTPUT_BASE:-${PACKAGE_DIR}/output}"
+OUTPUT_DIR="${OUTPUT_BASE}/${OUTPUT_VARIANT}"
+BUILD_DIR="${BUILD_BASE}/${OUTPUT_VARIANT}"
 SCRIPT_DIR="${PACKAGE_DIR}/scripts"
 
 # Map distro names to display names
@@ -131,7 +137,7 @@ if [ -f "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" ]; then
     VERSION="$(grep 'project.*VERSION' "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" 2>/dev/null | sed 's/.*VERSION \([0-9.]*\).*/\1/' || true)"
 fi
 if [ -z "$VERSION" ]; then
-    VERSION="0.4.0"
+    VERSION="0.5.0"
 fi
 DEBIAN_VERSION="${VERSION}-1"
 
@@ -190,6 +196,16 @@ build_app_package() {
 
     # Copy debian files to build area
     cp -r "${debian_dir}" "${build_area}/debian"
+
+    # Debhelper package-specific files must match the binary package name. The
+    # templates use the unsuffixed package name, so rename them after adding the
+    # distro suffix to keep dh_install and similar helpers active.
+    for debhelper_file in "${build_area}/debian/${pkg_name}."*; do
+        if [ -e "$debhelper_file" ]; then
+            debhelper_base="$(basename "$debhelper_file")"
+            mv "$debhelper_file" "${build_area}/debian/${suffixed_pkg_name}.${debhelper_base#${pkg_name}.}"
+        fi
+    done
 
     # Modify control file to add distro suffix to package name
     if [ -f "${build_area}/debian/control" ]; then

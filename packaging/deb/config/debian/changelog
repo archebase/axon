@@ -1,3 +1,10 @@
+axon-config (0.5.0-1) unstable; urgency=medium
+
+  * Release Axon v0.5.0.
+  * Add security hardening, upload policy controls, selective topic recording, and writer throughput observability updates.
+
+ -- ArcheBase <noreply@archebase.com>  Thu, 11 Jun 2026 00:00:00 +0800
+
 axon-config (0.4.0-1) unstable; urgency=medium
 
   * Initial packaging

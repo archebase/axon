@@ -9,6 +9,11 @@ set -e
 # =============================================================================
 # Builds Debian packages for ROS1 Noetic middleware plugin.
 # Requires a sourced ROS1 Noetic environment.
+#
+# Environment:
+#   OUTPUT_SUFFIX - Optional suffix for output directory
+#   AXON_PACKAGE_BUILD_BASE - Optional base directory for build artifacts
+#   AXON_PACKAGE_OUTPUT_BASE - Optional base directory for .deb output
 # =============================================================================
 
 # Detect if running in Docker
@@ -23,8 +28,12 @@ fi
 PACKAGE_DIR="${PROJECT_ROOT}/packaging/deb"
 # ROS1 Noetic runs on Ubuntu 20.04 (Focal)
 UBUNTU_DISTRO="focal"
-OUTPUT_DIR="${PACKAGE_DIR}/output/${UBUNTU_DISTRO}"
-BUILD_DIR="${PACKAGE_DIR}/build/${UBUNTU_DISTRO}"
+OUTPUT_SUFFIX="${OUTPUT_SUFFIX:-}"
+OUTPUT_VARIANT="${UBUNTU_DISTRO}${OUTPUT_SUFFIX:+-${OUTPUT_SUFFIX}}"
+BUILD_BASE="${AXON_PACKAGE_BUILD_BASE:-${PACKAGE_DIR}/build}"
+OUTPUT_BASE="${AXON_PACKAGE_OUTPUT_BASE:-${PACKAGE_DIR}/output}"
+OUTPUT_DIR="${OUTPUT_BASE}/${OUTPUT_VARIANT}"
+BUILD_DIR="${BUILD_BASE}/${OUTPUT_VARIANT}"
 
 # Colors for output
 RED='\033[0;31m'
@@ -58,8 +67,9 @@ fi
 mkdir -p "${OUTPUT_DIR}"
 mkdir -p "${BUILD_DIR}"
 
-# Clean build directory for ROS1
-rm -rf "${BUILD_DIR:?}"/ros1*
+# Clean only the ROS1 package artifacts for this output variant.
+rm -f "${OUTPUT_DIR}"/axon-plugin-ros1_*.deb 2>/dev/null || true
+rm -rf "${BUILD_DIR:?}"/axon-plugin-ros1
 mkdir -p "${BUILD_DIR}"
 
 # Get version from project
@@ -67,7 +77,7 @@ if [ -f "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" ]; then
     VERSION="$(grep 'project.*VERSION' "${PROJECT_ROOT}/apps/axon_recorder/CMakeLists.txt" | sed 's/.*VERSION \([0-9.]*\).*/\1/')"
 fi
 if [ -z "$VERSION" ]; then
-    VERSION="0.4.0"
+    VERSION="0.5.0"
 fi
 DEBIAN_VERSION="${VERSION}-1"
 
@@ -120,6 +130,10 @@ build_plugin() {
 
     # Copy debian files to build area
     cp -r "${debian_dir}" "${build_area}/debian"
+
+    if [ -f "${build_area}/debian/control" ]; then
+        sed -i "s/axon-recorder/axon-recorder-${UBUNTU_DISTRO}/g" "${build_area}/debian/control"
+    fi
 
     # Update version in changelog
     if [ -f "${build_area}/debian/changelog" ]; then

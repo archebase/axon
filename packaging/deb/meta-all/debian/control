@@ -25,5 +25,6 @@ Description: Axon - Complete installation (core tools only)
   - axon-system: Host and runtime monitor
   - axon-dispatcher: Unified CLI entry point
  .
- Plugin packages (axon-plugin-ros2, axon-plugin-ros1, axon-plugin-udp,
- axon-plugin-zenoh) must be installed separately based on your needs.
+ Plugin packages (axon-plugin-ros1, axon-plugin-ros2-humble,
+ axon-plugin-ros2-jazzy, and axon-plugin-udp-<distro>) must be installed
+ separately based on your needs.

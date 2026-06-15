@@ -33,6 +33,7 @@
 #   AXON_TRANSFER_CFG=/etc/axon/transfer.yaml
 #   AXON_LOG_DIR=/var/log/axon
 #   AXON_WS_TOKEN=<jwt>
+#   AXON_RECORDER_AUTH_TOKEN_FILE=/var/lib/axon/secrets/recorder_http.token
 #   ROS_MASTER_URI=http://localhost:11311
 
 set -euo pipefail
@@ -52,6 +53,7 @@ LOG_DIR=${AXON_LOG_DIR:-/var/log/axon}
 RECORDER_LOG="$LOG_DIR/recorder.out"
 TRANSFER_LOG="$LOG_DIR/transfer.out"
 PANEL_LOG="$LOG_DIR/panel.out"
+RECORDER_HTTP_TOKEN_FILE=${AXON_RECORDER_AUTH_TOKEN_FILE:-/var/lib/axon/secrets/recorder_http.token}
 
 # Resolve the directory this script lives in so we can locate sibling helpers
 # (e.g. axon-log-filter.py) regardless of how the user invoked us.
@@ -188,7 +190,9 @@ start_all() {
 
   # Window 2 (optional): panel
   if [ "${WITH_PANEL:-0}" = "1" ] && [ -x "$PANEL_BIN" ]; then
-    local pa_wrapper; pa_wrapper=$(wrap_cmd panel "$PANEL_LOG" "$PANEL_BIN")
+    local pa_wrapper; pa_wrapper=$(wrap_cmd panel "$PANEL_LOG" \
+      env AXON_RECORDER_HOST=127.0.0.1 AXON_RECORDER_PORT=8080 \
+      AXON_RECORDER_AUTH_TOKEN_FILE="$RECORDER_HTTP_TOKEN_FILE" "$PANEL_BIN")
     tmux new-window -t "$SESSION:" -n panel "$pa_wrapper"
   fi
 

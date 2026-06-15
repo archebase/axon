@@ -2,4 +2,4 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 
 # Install default configuration file to /opt/axon/share/config
-apps/axon_transfer/config/transfer_config.yaml opt/axon/share/config/
+config/transfer_config.yaml opt/axon/share/config/
