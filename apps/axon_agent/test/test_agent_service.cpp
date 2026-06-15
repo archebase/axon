@@ -2,17 +2,121 @@
 //
 // SPDX-License-Identifier: MulanPSL-2.0
 
+#include <boost/asio.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 
 #include "agent_service.hpp"
 
 namespace {
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+using tcp = asio::ip::tcp;
+
+class RecorderStatusServer {
+public:
+  RecorderStatusServer()
+      : acceptor_(io_context_) {
+    boost::system::error_code ec;
+    acceptor_.open(tcp::v4(), ec);
+    require_no_error(ec, "open recorder status server");
+    acceptor_.set_option(asio::socket_base::reuse_address(true), ec);
+    require_no_error(ec, "configure recorder status server");
+    acceptor_.bind({asio::ip::make_address("127.0.0.1"), 0}, ec);
+    require_no_error(ec, "bind recorder status server");
+    acceptor_.listen(asio::socket_base::max_listen_connections, ec);
+    require_no_error(ec, "listen recorder status server");
+    port_ = acceptor_.local_endpoint().port();
+    thread_ = std::thread([this]() {
+      accept_once();
+    });
+  }
+
+  RecorderStatusServer(const RecorderStatusServer&) = delete;
+  RecorderStatusServer& operator=(const RecorderStatusServer&) = delete;
+
+  ~RecorderStatusServer() {
+    boost::system::error_code ec;
+    acceptor_.close(ec);
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  std::uint16_t port() const {
+    return port_;
+  }
+
+  std::string observed_authorization() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return observed_authorization_;
+  }
+
+  std::string observed_target() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return observed_target_;
+  }
+
+private:
+  static void require_no_error(const boost::system::error_code& ec, const std::string& action) {
+    if (ec) {
+      throw std::runtime_error(action + " failed: " + ec.message());
+    }
+  }
+
+  void accept_once() {
+    tcp::socket socket(io_context_);
+    boost::system::error_code ec;
+    acceptor_.accept(socket, ec);
+    if (ec) {
+      return;
+    }
+
+    beast::flat_buffer buffer;
+    http::request<http::string_body> request;
+    http::read(socket, buffer, request, ec);
+    if (ec) {
+      return;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto authorization = request[http::field::authorization];
+      observed_authorization_ = std::string(authorization.data(), authorization.size());
+      observed_target_ = std::string(request.target());
+    }
+
+    http::response<http::string_body> response{http::status::ok, request.version()};
+    response.set(http::field::server, "agent-test-recorder");
+    response.set(http::field::content_type, "application/json");
+    response.body() =
+      R"JSON({"success":true,"message":"recorder status fetched","data":{"state":"idle","version":"0.5.0","running":false}})JSON";
+    response.prepare_payload();
+    http::write(socket, response, ec);
+    socket.shutdown(tcp::socket::shutdown_both, ec);
+  }
+
+  asio::io_context io_context_;
+  tcp::acceptor acceptor_;
+  std::thread thread_;
+  mutable std::mutex mutex_;
+  std::string observed_authorization_;
+  std::string observed_target_;
+  std::uint16_t port_ = 0;
+};
 
 std::filesystem::path make_temp_dir(const std::string& name) {
   const auto base = std::filesystem::temp_directory_path() /
@@ -47,6 +151,7 @@ int main() {
     const auto state_dir = root / "state";
     const auto action_manifest_dir = root / "actions.d";
     const auto action_command_dir = root / "opt" / "axon" / "actions";
+    const auto recorder_token_file = profile_dir / "secrets" / "recorder_http.token";
     std::filesystem::create_directories(action_manifest_dir);
     std::filesystem::create_directories(action_command_dir);
 
@@ -74,9 +179,15 @@ managed_processes:
       timeout_ms: 123
 )YAML"
     );
+    write_file(recorder_token_file, "\n token-from-file \r\n");
     write_file(
       profile_dir / "recorder.yaml",
-      R"YAML(process:
+      R"YAML(http_server:
+  host: 0.0.0.0
+  port: 18080
+  auth_token: inline-token
+  auth_token_file: secrets/recorder_http.token
+process:
   executable: axon-recorder
   args:
     - --config
@@ -173,9 +284,73 @@ managed_processes:
     require(!response.success, "recorder status should fail when recorder is not running");
     require(response.data["queryable"].get<bool>(), "recorder status should be queryable");
     require(!response.data["reachable"].get<bool>(), "recorder status should not be reachable");
+    require(response.data["port"].get<int>() == 18080, "recorder status port mismatch");
+    require(response.data["auth"]["configured"].get<bool>(), "recorder auth should be configured");
+    require(response.data["auth"]["loaded"].get<bool>(), "recorder auth should be loaded");
+    require(
+      response.data["auth"]["source"].get<std::string>() == "token_file",
+      "recorder auth source mismatch"
+    );
+    require(
+      response.data["auth"]["token_file"].get<std::string>() == recorder_token_file.string(),
+      "recorder auth token_file mismatch"
+    );
+    require(
+      response.data.dump().find("token-from-file") == std::string::npos,
+      "recorder auth token leaked"
+    );
+    require(
+      response.data.dump().find("inline-token") == std::string::npos,
+      "recorder inline auth token leaked"
+    );
     require(
       response.data["rpc_path"].get<std::string>() == "/rpc/status",
       "recorder status rpc_path mismatch"
+    );
+
+    RecorderStatusServer recorder_status_server;
+    write_file(
+      profile_dir / "recorder.yaml",
+      std::string(R"YAML(http_server:
+  host: 0.0.0.0
+  port: )YAML") +
+        std::to_string(recorder_status_server.port()) + R"YAML(
+  auth_token: inline-token
+  auth_token_file: secrets/recorder_http.token
+process:
+  executable: axon-recorder
+  args:
+    - --config
+    - recorder.yaml
+  working_directory: .
+  pid_file: custom/recorder.pid
+  metadata_file: custom/recorder.json
+  stdout_log: custom/recorder.stdout.log
+  stderr_log: custom/recorder.stderr.log
+  stop_timeout_sec: 11
+  fingerprint: recorder-fingerprint
+  health_check:
+    type: process
+    timeout_ms: 250
+)YAML"
+    );
+
+    response = service.get_recorder_status();
+    require(response.success, "recorder status should succeed when recorder is reachable");
+    require(response.data["reachable"].get<bool>(), "recorder status should be reachable");
+    require(response.data["http_status"].get<int>() == 200, "recorder status http mismatch");
+    require(response.data["state"].get<std::string>() == "idle", "recorder state mismatch");
+    require(response.data["version"].get<std::string>() == "0.5.0", "recorder version mismatch");
+    require(
+      recorder_status_server.observed_target() == "/rpc/status", "recorder status target mismatch"
+    );
+    require(
+      recorder_status_server.observed_authorization() == "Bearer token-from-file",
+      "recorder status auth header mismatch"
+    );
+    require(
+      response.data.dump().find("token-from-file") == std::string::npos,
+      "reachable recorder status leaked token"
     );
 
     response = service.get_action_sync_status();

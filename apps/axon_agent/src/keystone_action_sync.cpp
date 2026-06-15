@@ -56,7 +56,7 @@ std::string trim_trailing_slashes(std::string value) {
   return value;
 }
 
-std::string ensure_leading_slash(std::string value) {
+std::string ensure_leading_slash(const std::string& value) {
   if (value.empty() || value.front() == '/') {
     return value;
   }

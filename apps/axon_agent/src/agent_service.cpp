@@ -12,6 +12,7 @@
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -25,7 +26,7 @@
 #include <vector>
 
 #ifndef AXON_AGENT_VERSION
-#define AXON_AGENT_VERSION "0.4.0"
+#define AXON_AGENT_VERSION "0.5.0"
 #endif
 
 namespace axon {
@@ -45,6 +46,8 @@ struct RecorderRpcEndpoint {
   std::string bind_host = "0.0.0.0";
   std::string connect_host = "127.0.0.1";
   std::string auth_token;
+  std::string auth_token_source;
+  std::filesystem::path auth_token_file;
   std::filesystem::path config_path;
   std::uint16_t port = 8080;
   std::string url;
@@ -53,6 +56,41 @@ struct RecorderRpcEndpoint {
 
 std::string path_string(const std::filesystem::path& path) {
   return path.lexically_normal().string();
+}
+
+std::string trim_copy(std::string value) {
+  const auto is_space = [](unsigned char c) {
+    return std::isspace(c) != 0;
+  };
+  const auto first = std::find_if_not(value.begin(), value.end(), is_space);
+  const auto last = std::find_if_not(value.rbegin(), value.rend(), is_space).base();
+  if (first >= last) {
+    return "";
+  }
+  return std::string(first, last);
+}
+
+std::string read_auth_token_file(const std::filesystem::path& path, std::string& error) {
+  std::ifstream input(path, std::ios::binary);
+  if (!input.good()) {
+    error = "failed to read recorder auth token file: " + path_string(path);
+    return "";
+  }
+
+  std::ostringstream buffer;
+  buffer << input.rdbuf();
+  auto token = trim_copy(buffer.str());
+  if (token.empty()) {
+    error = "recorder auth token file is empty: " + path_string(path);
+  }
+  return token;
+}
+
+std::filesystem::path resolve_config_relative_path(
+  const std::filesystem::path& config_path, const std::string& value
+) {
+  const std::filesystem::path path(value);
+  return path.is_absolute() ? path : config_path.parent_path() / path;
 }
 
 std::string now_iso8601() {
@@ -147,7 +185,22 @@ RecorderRpcEndpoint load_recorder_rpc_endpoint(const std::filesystem::path& reco
         endpoint.port = http_server["port"].as<std::uint16_t>();
       }
       if (http_server["auth_token"]) {
-        endpoint.auth_token = http_server["auth_token"].as<std::string>();
+        endpoint.auth_token = trim_copy(http_server["auth_token"].as<std::string>());
+        if (!endpoint.auth_token.empty()) {
+          endpoint.auth_token_source = "inline";
+        }
+      }
+      if (http_server["auth_token_file"]) {
+        const auto token_file = trim_copy(http_server["auth_token_file"].as<std::string>());
+        if (!token_file.empty()) {
+          endpoint.auth_token_file = resolve_config_relative_path(recorder_yaml, token_file);
+          std::string token_error;
+          endpoint.auth_token = read_auth_token_file(endpoint.auth_token_file, token_error);
+          endpoint.auth_token_source = "token_file";
+          if (!token_error.empty()) {
+            endpoint.error = token_error;
+          }
+        }
       }
     }
 
@@ -156,6 +209,9 @@ RecorderRpcEndpoint load_recorder_rpc_endpoint(const std::filesystem::path& reco
 
     if (endpoint.mode != "http_server") {
       endpoint.error = "recorder rpc mode is not http_server: " + endpoint.mode;
+      return endpoint;
+    }
+    if (!endpoint.error.empty()) {
       return endpoint;
     }
 
@@ -183,6 +239,14 @@ nlohmann::json fetch_recorder_rpc(
     {"rpc_path", rpc_path},
     {"config_path", path_string(endpoint.config_path)},
     {"reachable", false},
+    {"auth",
+     {
+       {"configured", !endpoint.auth_token_source.empty()},
+       {"loaded", !endpoint.auth_token.empty()},
+       {"source", endpoint.auth_token_source},
+       {"token_file",
+        endpoint.auth_token_file.empty() ? "" : path_string(endpoint.auth_token_file)},
+     }},
   };
 
   if (!endpoint.error.empty()) {
