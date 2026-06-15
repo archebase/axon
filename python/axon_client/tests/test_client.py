@@ -126,7 +126,10 @@ class TestRecordingControl:
             assert client._cached_state == RecorderState.RECORDING
             mock_post.assert_called_once()
             call_args = mock_post.call_args
-            assert json.loads(call_args[1]["json"])["task_id"] == "task_001"
+            payload = call_args[1]["json"]
+            if isinstance(payload, str):
+                payload = json.loads(payload)
+            assert payload["task_id"] == "task_001"
 
     def test_begin_with_cached_task_id(self, client):
         """Test begin with cached task ID."""
@@ -339,7 +342,7 @@ class TestErrorHandling:
     def test_connection_error(self, client):
         """Test that connection failures raise ConnectionError."""
         with mock.patch.object(client.session, "post") as mock_post:
-            mock_post.side_effect = requests.exceptions.ConnectError()
+            mock_post.side_effect = requests.exceptions.ConnectionError()
 
             with pytest.raises(AxonConnectionError):
                 client.begin("task_001")

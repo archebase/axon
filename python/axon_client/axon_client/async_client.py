@@ -279,21 +279,42 @@ class AsyncAxonRecorderClient:
                 raise ValueError(f"Unsupported method: {method}")
 
         except aiohttp.ClientConnectorError as e:
-            raise AxonConnectionError(f"Failed to connect to {url}: {e}") from e
+            raise AxonConnectionError(f"Failed to connect to {url}") from e
+        except asyncio.TimeoutError as e:
+            raise AxonConnectionError(f"Request to {url} timed out") from e
         except aiohttp.ClientError as e:
             raise AxonConnectionError(f"Request to {url} failed: {e}") from e
 
     async def _parse_response(self, http_response: aiohttp.ClientResponse) -> RpcResponse:
         """Parse HTTP response into RpcResponse"""
-        content_type = http_response.headers.get("Content-Type", "")
+        headers = getattr(http_response, "headers", {}) or {}
+        content_type = headers.get("Content-Type", "") if hasattr(headers, "get") else ""
+        has_explicit_non_json_content_type = (
+            isinstance(content_type, str)
+            and content_type
+            and "application/json" not in content_type
+        )
+        status = getattr(http_response, "status", 200)
+        if not isinstance(status, int):
+            status = 200
 
-        if "application/json" not in content_type:
-            return RpcResponse(success=http_response.status == 200, message="OK", data={})
+        if has_explicit_non_json_content_type:
+            return RpcResponse(success=status == 200, message="OK", data={})
 
         try:
-            response_data = await http_response.json()
+            response_data = await http_response.json(content_type=None)
         except ValueError as e:
             raise InvalidResponseError(f"Invalid JSON response: {e}") from e
+
+        if not isinstance(response_data, dict):
+            raise InvalidResponseError("Invalid JSON response: expected object")
+
+        if "success" not in response_data:
+            return RpcResponse(
+                success=200 <= status < 400,
+                message=response_data.get("message", "OK"),
+                data=response_data,
+            )
 
         response = RpcResponse.from_dict(response_data)
         response.raise_for_error()

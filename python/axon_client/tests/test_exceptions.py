@@ -75,9 +75,11 @@ class TestConnectionError:
         try:
             raise OSError("Connection refused")
         except OSError as e:
-            exc = AxonConnectionError("Failed to connect") from e
-            assert exc.__cause__ is e
-            assert isinstance(exc, AxonConnectionError)
+            try:
+                raise AxonConnectionError("Failed to connect") from e
+            except AxonConnectionError as exc:
+                assert exc.__cause__ is e
+                assert isinstance(exc, AxonConnectionError)
 
 
 class TestInvalidResponseError:

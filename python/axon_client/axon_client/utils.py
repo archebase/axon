@@ -9,8 +9,11 @@ Utility functions for Axon recorder client.
 
 def build_base_url(host: str, port: int) -> str:
     """Build base URL from host and port"""
-    # If host already includes scheme, use as-is
+    host = host.rstrip("/")
     if "://" in host:
-        return host.rstrip("/")
+        scheme, rest = host.split("://", 1)
+        if ":" in rest.rsplit("@", 1)[-1]:
+            return host
+        return f"{scheme}://{rest}:{port}"
     # Default to http://
     return f"http://{host}:{port}"

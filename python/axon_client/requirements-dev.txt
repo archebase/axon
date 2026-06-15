@@ -9,7 +9,6 @@ pytest>=7.4.0
 pytest-asyncio>=0.21.0
 pytest-cov>=4.1.0
 responses>=0.23.0
-aioresponses>=0.7.0
 
 # Code quality
 black>=23.0.0

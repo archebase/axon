@@ -397,24 +397,45 @@ class AxonRecorderClient:
             else:
                 raise ValueError(f"Unsupported method: {method}")
 
-        except requests.exceptions.ConnectException as e:
+        except requests.exceptions.ConnectTimeout as e:
+            raise AxonConnectionError(f"Failed to connect to {url}: {e}") from e
+        except requests.exceptions.ConnectionError as e:
             raise AxonConnectionError(f"Failed to connect to {url}: {e}") from e
         except requests.exceptions.Timeout as e:
             raise AxonConnectionError(f"Request to {url} timed out") from e
         except requests.exceptions.RequestException as e:
             raise AxonConnectionError(f"Request to {url} failed: {e}") from e
 
-        # Check for non-JSON responses (health check, etc.)
-        content_type = http_response.headers.get("Content-Type", "")
-        if "application/json" not in content_type:
+        headers = getattr(http_response, "headers", {}) or {}
+        content_type = headers.get("Content-Type", "") if hasattr(headers, "get") else ""
+        has_explicit_non_json_content_type = (
+            isinstance(content_type, str)
+            and content_type
+            and "application/json" not in content_type
+        )
+        status_code = getattr(http_response, "status_code", 200)
+        if not isinstance(status_code, int):
+            status_code = 200
+
+        if has_explicit_non_json_content_type:
             # Non-JSON response - return basic response
-            return RpcResponse(success=http_response.status_code == 200, message="OK", data={})
+            return RpcResponse(success=status_code == 200, message="OK", data={})
 
         # Parse JSON response
         try:
             response_data = http_response.json()
         except ValueError as e:
             raise InvalidResponseError(f"Invalid JSON response: {e}") from e
+
+        if not isinstance(response_data, dict):
+            raise InvalidResponseError("Invalid JSON response: expected object")
+
+        if "success" not in response_data:
+            return RpcResponse(
+                success=200 <= status_code < 400,
+                message=response_data.get("message", "OK"),
+                data=response_data,
+            )
 
         response = RpcResponse.from_dict(response_data)
         response.raise_for_error()

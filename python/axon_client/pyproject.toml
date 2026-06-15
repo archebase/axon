@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "axon-client"
-version = "0.4.0"
+version = "0.5.0"
 description = "Python HTTP client for Axon recorder"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -39,7 +39,6 @@ dev = [
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.1.0",
     "responses>=0.23.0",
-    "aioresponses>=0.7.0",
     "black>=23.0.0",
     "mypy>=1.5.0",
     "flake8>=6.1.0",

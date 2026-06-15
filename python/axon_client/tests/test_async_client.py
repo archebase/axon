@@ -5,11 +5,14 @@
 """Tests for AsyncAxonRecorderClient (asynchronous HTTP client)."""
 
 import json
+from unittest import mock
 
+import aiohttp
 import pytest
 from aiohttp import ClientSession, ClientTimeout
+from aiohttp.client_reqrep import ConnectionKey
 
-from axon_client import AsyncAxonRecorderClient, RecorderState, RpcResponse, Statistics, TaskConfig
+from axon_client import AsyncAxonRecorderClient, RecorderState, TaskConfig
 from axon_client.exceptions import (
     ConnectionError as AxonConnectionError,
     InvalidResponseError,
@@ -18,12 +21,124 @@ from axon_client.exceptions import (
 )
 
 
+class FakeAiohttpResponse:
+    """Minimal aiohttp response double for AsyncAxonRecorderClient tests."""
+
+    def __init__(self, *, payload=None, body="", content_type="application/json", status=200, headers=None):
+        self._payload = payload
+        self._body = body
+        self.status = status
+        self.headers = {"Content-Type": content_type}
+        if headers:
+            self.headers.update(headers)
+
+    async def json(self, **kwargs):
+        if self._payload is not None:
+            return self._payload
+        return json.loads(self._body)
+
+
+class FakeAiohttpRequest:
+    def __init__(self, response=None, exception=None):
+        self._response = response
+        self._exception = exception
+
+    async def __aenter__(self):
+        if self._exception:
+            raise self._exception
+        return self._response
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        return False
+
+
+class FakeAiohttpSession:
+    def __init__(self, registry):
+        self._registry = registry
+        self.closed = False
+
+    def get(self, url, **kwargs):
+        return self._registry.request("GET", url)
+
+    def post(self, url, **kwargs):
+        return self._registry.request("POST", url)
+
+    async def close(self):
+        self.closed = True
+
+
+class FakeAiohttpRegistry:
+    def __init__(self):
+        self.session = FakeAiohttpSession(self)
+        self._routes = {}
+
+    def get(self, url, **kwargs):
+        self._register("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        self._register("POST", url, **kwargs)
+
+    def request(self, method, url):
+        route = self._routes.get((method, url))
+        if route is None:
+            raise AssertionError(f"Unexpected {method} request to {url}")
+        if route["exception"] is not None:
+            return FakeAiohttpRequest(exception=route["exception"])
+        response = FakeAiohttpResponse(
+            payload=route["payload"],
+            body=route["body"],
+            content_type=route["content_type"],
+            status=route["status"],
+            headers=route["headers"],
+        )
+        return FakeAiohttpRequest(response=response)
+
+    def _register(
+        self,
+        method,
+        url,
+        *,
+        payload=None,
+        body="",
+        content_type="application/json",
+        status=200,
+        headers=None,
+        exception=None,
+    ):
+        self._routes[(method, url)] = {
+            "payload": payload,
+            "body": body,
+            "content_type": content_type,
+            "status": status,
+            "headers": headers,
+            "exception": exception,
+        }
+
+
+def make_connector_error():
+    key = ConnectionKey(
+        host="localhost",
+        port=8080,
+        is_ssl=False,
+        ssl=False,
+        proxy=None,
+        proxy_auth=None,
+        proxy_headers_hash=None,
+    )
+    return aiohttp.ClientConnectorError(key, OSError(111, "Connection refused"))
+
+
 @pytest.fixture
-async def client():
+def aiohttp_mock():
+    """Registry for async HTTP responses used by the fake client session."""
+    return FakeAiohttpRegistry()
+
+
+@pytest.fixture
+async def client(aiohttp_mock):
     """Create a test async client instance."""
     client = AsyncAxonRecorderClient(host="localhost", port=8080)
-    # Ensure session is created
-    client._session = ClientSession()
+    client._session = aiohttp_mock.session
     yield client
     await client.close()
 
@@ -318,8 +433,7 @@ class TestAsyncQueryEndpoints:
     async def test_health_unhealthy(self, client, aiohttp_mock):
         """Test health check when recorder is unhealthy."""
         # Simulate connection error
-        import aiohttp
-        aiohttp_mock.get("http://localhost:8080/", exception=aiohttp.ClientConnectorError(None, None))
+        aiohttp_mock.get("http://localhost:8080/", exception=make_connector_error())
 
         assert await client.health() is False
 
@@ -345,10 +459,9 @@ class TestAsyncErrorHandling:
     @pytest.mark.asyncio
     async def test_connection_error(self, client, aiohttp_mock):
         """Test that connection failures raise ConnectionError."""
-        import aiohttp
         aiohttp_mock.post(
             "http://localhost:8080/rpc/begin",
-            exception=aiohttp.ClientConnectorError(None, None)
+            exception=make_connector_error()
         )
 
         with pytest.raises(AxonConnectionError):
@@ -357,19 +470,14 @@ class TestAsyncErrorHandling:
     @pytest.mark.asyncio
     async def test_invalid_json_response(self, client, aiohttp_mock):
         """Test that invalid JSON raises InvalidResponseError."""
-        import aiohttp
         aiohttp_mock.post(
             "http://localhost:8080/rpc/begin",
             content_type="application/json",
             body="Invalid JSON"
         )
 
-        # aioresponses handles this differently
-        # Just verify the client doesn't crash
-        try:
+        with pytest.raises(InvalidResponseError):
             await client.begin("task_001")
-        except (InvalidResponseError, RpcError):
-            pass  # Expected
 
 
 class TestAsyncPollingHelpers:
@@ -378,7 +486,7 @@ class TestAsyncPollingHelpers:
     @pytest.mark.asyncio
     async def test_wait_for_state_success(self, client):
         """Test wait_for_state reaches target state."""
-        with pytest.mock.patch.object(
+        with mock.patch.object(
             client, "get_state",
             side_effect=[
                 (RecorderState.READY, None),
@@ -391,7 +499,7 @@ class TestAsyncPollingHelpers:
     @pytest.mark.asyncio
     async def test_wait_for_state_timeout(self, client):
         """Test wait_for_state times out."""
-        with pytest.mock.patch.object(
+        with mock.patch.object(
             client, "get_state",
             return_value=(RecorderState.READY, None)
         ):
@@ -401,7 +509,7 @@ class TestAsyncPollingHelpers:
     @pytest.mark.asyncio
     async def test_wait_for_recording_complete(self, client):
         """Test wait_for_recording_complete convenience method."""
-        with pytest.mock.patch.object(
+        with mock.patch.object(
             client, "get_state",
             side_effect=[
                 (RecorderState.RECORDING, None),
@@ -426,13 +534,6 @@ class TestAsyncTimeoutAndSession:
     async def test_request_timeout(self, client, aiohttp_mock):
         """Test that request timeout is handled correctly."""
         import asyncio
-        import aiohttp
-
-        # Simulate a slow server that times out
-        async def slow_response(*args, **kwargs):
-            await asyncio.sleep(2)  # Simulate delay
-            return None
-
         aiohttp_mock.post(
             "http://localhost:8080/rpc/begin",
             exception=asyncio.TimeoutError()
@@ -524,12 +625,3 @@ class TestAsyncTimeoutAndSession:
         assert len(results) == 3
         for state, _ in results:
             assert state == RecorderState.IDLE
-
-
-# pytest fixtures for aiohttp mocking
-@pytest.fixture
-def aiohttp_mock():
-    """Fixture for aioresponses mocking."""
-    import aioresponses
-    with aioresponses.aioresponses() as m:
-        yield m
