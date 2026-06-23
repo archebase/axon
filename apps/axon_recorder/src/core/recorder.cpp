@@ -1460,10 +1460,38 @@ bool AxonRecorder::start() {
     return false;
   }
 
-  // Transition from READY to RECORDING
+  // Start worker threads before entering RECORDING. Resident subscribers may
+  // already be receiving middleware traffic, but callbacks are gated by state
+  // and will not enqueue until the transition below succeeds.
+  worker_pool_->start();
+
+  // Start all middleware plugins (ROS + UDP, etc.) in config load order
+  for (const auto& name : plugin_startup_order_) {
+    const auto* pd = plugin_loader_.get_descriptor(name);
+    auto* plugin = plugin_loader_.get_plugin(name);
+    if (plugin && plugin->running) {
+      continue;
+    }
+    AxonStatus st = pd->vtable->start();
+    if (st != AXON_SUCCESS) {
+      set_error_helper(std::string("Plugin start failed (") + name + "): " + status_to_string(st));
+      state_manager_.transition_to(RecorderState::IDLE, error_msg);
+      worker_pool_->stop();
+      current_session_subscriptions_.clear();
+      current_session_subscriptions_initialized_ = false;
+      recording_session_.reset();
+      return false;
+    }
+    if (plugin) {
+      plugin->running = true;
+    }
+  }
+
+  // Transition from READY to RECORDING after subscribers and workers are ready.
   if (!state_manager_.transition(RecorderState::READY, RecorderState::RECORDING, error_msg)) {
     set_error_helper("State transition to RECORDING failed: " + error_msg);
     state_manager_.transition_to(RecorderState::IDLE, error_msg);
+    worker_pool_->stop();
     current_session_subscriptions_.clear();
     current_session_subscriptions_initialized_ = false;
     recording_session_.reset();
@@ -1482,22 +1510,6 @@ bool AxonRecorder::start() {
     http_callback_client_->post_start_callback_async(*task_config_, payload);
   }
 
-  // Start all middleware plugins (ROS + UDP, etc.) in config load order
-  for (const auto& name : plugin_startup_order_) {
-    const auto* pd = plugin_loader_.get_descriptor(name);
-    AxonStatus st = pd->vtable->start();
-    if (st != AXON_SUCCESS) {
-      set_error_helper(std::string("Plugin start failed (") + name + "): " + status_to_string(st));
-      state_manager_.transition_to(RecorderState::IDLE, error_msg);
-      current_session_subscriptions_.clear();
-      current_session_subscriptions_initialized_ = false;
-      recording_session_.reset();
-      return false;
-    }
-  }
-
-  // Start worker thread pool
-  worker_pool_->start();
   running_.store(true);
 
   return true;
@@ -1516,21 +1528,19 @@ void AxonRecorder::stop() {
   //
   // ABI v1.2 zero-copy messages land in per-topic queues wrapped in
   // PooledBuffer::adopt(), whose external_release_ is a function pointer
-  // into the producing plugin's .text section. The plugin now remains loaded
-  // for the AxonRecorder process lifetime, so ordinary finish only stops
-  // producers/subscriptions and drains queues. Final dlclose happens from
-  // shutdown_plugins() during destruction.
+  // into the producing plugin's .text section. Plugins, executors, and
+  // subscriptions remain alive for the AxonRecorder process lifetime; ordinary
+  // finish only gates callbacks out of RECORDING and drains worker queues.
   //
   // To guarantee zero data loss while preserving process-lifetime middleware
   // state, shutdown proceeds in this order:
   //
-  //   1. Halt every plugin's producer loop (e.g. the ROS2 executor).
-  //      After plugin->stop() returns, no callback is in flight and no
-  //      further MessageItems will be enqueued.
+  //   1. Leave RECORDING first so resident subscriber callbacks drop new
+  //      middleware messages instead of enqueuing them.
   //   2. Stop the worker pool. Each worker exits its main loop and then
   //      runs its internal drain, dispatching every queued item into the
   //      still-open recording_session_ — so the messages that legitimately
-  //      arrived before step (1) are all persisted to MCAP.
+  //      arrived before step (1) are persisted to MCAP.
   //   3. Call drain_remaining_sync() as defense-in-depth. Under a healthy
   //      sequence this is a no-op; if a future change ever reintroduces a
   //      producer/consumer ordering bug, this catches residual items on
@@ -1540,42 +1550,9 @@ void AxonRecorder::stop() {
   //   5. Keep plugins loaded. This preserves process-lifetime middleware
   //      state (notably ROS1 roscpp/xmlrpcpp) across sessions.
 
-  // 1. Stop per-session plugin producers so no more messages can be enqueued.
-  const std::vector<std::string> stop_order =
-    !plugin_startup_order_.empty() ? plugin_startup_order_ : plugin_loader_.loaded_plugins();
-  for (const auto& plugin_name : stop_order) {
-    const auto* descriptor = plugin_loader_.get_descriptor(plugin_name);
-    if (!descriptor || !descriptor->vtable) {
-      continue;
-    }
-
-    AxonStatus status = AXON_SUCCESS;
-    AxonSessionStopFn session_stop = plugin_session_stop(descriptor);
-    AXON_LOG_INFO(
-      "Stopping plugin session" << axon::logging::kv("plugin", plugin_name)
-                                << axon::logging::kv("has_session_stop", session_stop != nullptr)
-    );
-    if (session_stop) {
-      status = session_stop();
-    } else if (descriptor->vtable->stop) {
-      // Backward compatibility for plugins that do not yet expose the v1.3
-      // session-stop slot. ROS1 should use session_stop so its process-wide
-      // roscpp/xmlrpcpp state survives between sessions.
-      status = descriptor->vtable->stop();
-      if (status == AXON_SUCCESS) {
-        plugin_init_ok_[plugin_name] = false;
-      }
-    }
-
-    if (status != AXON_SUCCESS) {
-      AXON_LOG_ERROR(
-        "Plugin session stop failed" << axon::logging::kv("plugin", plugin_name)
-                                     << axon::logging::kv("status", status_to_string(status))
-      );
-    } else {
-      AXON_LOG_INFO("Plugin session stopped" << axon::logging::kv("plugin", plugin_name));
-    }
-  }
+  // 1. Gate resident subscriber callbacks before stopping workers. Plugins
+  // remain spinning so subscriptions do not churn between recordings.
+  state_manager_.transition_to(RecorderState::IDLE, error_msg);
 
   // 2. Stop worker thread pool (workers drain remaining messages into the
   //    still-open recording_session_ before exiting).
@@ -1659,9 +1636,6 @@ void AxonRecorder::stop() {
     std::lock_guard<std::mutex> lock(drop_report_mutex_);
     drop_report_states_.clear();
   }
-
-  // Transition back to IDLE
-  state_manager_.transition_to(RecorderState::IDLE, error_msg);
 
   reset_pause_tracking();
 
@@ -2493,6 +2467,10 @@ void AxonRecorder::on_message(
     return;
   }
 
+  if (get_subscription_config(topic_name != nullptr ? topic_name : "") == nullptr) {
+    return;
+  }
+
   uint64_t receive_time_ns = get_steady_clock_ns();
 
   // Acquire a pool-backed buffer sized for this payload. On the steady-state
@@ -2524,6 +2502,13 @@ void AxonRecorder::on_message_v2(
   // so we must still call the release function even though we don't enqueue.
   if (!state_manager_.is_state(RecorderState::RECORDING) ||
       disk_hard_limit_reached_.load(std::memory_order_acquire)) {
+    if (release_fn) {
+      release_fn(release_opaque);
+    }
+    return;
+  }
+
+  if (get_subscription_config(topic_name != nullptr ? topic_name : "") == nullptr) {
     if (release_fn) {
       release_fn(release_opaque);
     }

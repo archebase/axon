@@ -97,15 +97,39 @@ TEST_F(WorkerThreadPoolTest, CreateTopicWorker) {
   EXPECT_EQ(topics[0], "/test_topic");
 }
 
-TEST_F(WorkerThreadPoolTest, CannotCreateDuplicateTopic) {
-  auto handler =
-    [](const std::string&, const std::string&, int64_t, const uint8_t*, size_t, uint32_t) {
+TEST_F(WorkerThreadPoolTest, ReusesDuplicateTopicWorker) {
+  std::atomic<int> first_handler_count{0};
+  std::atomic<int> second_handler_count{0};
+  auto first_handler =
+    [&](const std::string&, const std::string&, int64_t, const uint8_t*, size_t, uint32_t) {
+      first_handler_count.fetch_add(1);
+      return true;
+    };
+  auto second_handler =
+    [&](const std::string&, const std::string&, int64_t, const uint8_t*, size_t, uint32_t) {
+      second_handler_count.fetch_add(1);
       return true;
     };
 
-  EXPECT_TRUE(pool_->create_topic_worker("/test", handler));
-  EXPECT_FALSE(pool_->create_topic_worker("/test", handler));
+  EXPECT_TRUE(pool_->create_topic_worker("/test", first_handler));
+  EXPECT_TRUE(pool_->create_topic_worker("/test", second_handler));
   EXPECT_EQ(pool_->topic_count(), 1);
+
+  pool_->start();
+  MessageItem item(12345, "test_type", {0x01});
+  EXPECT_TRUE(pool_->try_push("/test", std::move(item)));
+
+  auto start = std::chrono::steady_clock::now();
+  while (second_handler_count.load() < 1) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) {
+      FAIL() << "Timeout waiting for reused topic worker";
+    }
+  }
+  pool_->stop();
+
+  EXPECT_EQ(first_handler_count.load(), 0);
+  EXPECT_EQ(second_handler_count.load(), 1);
 }
 
 TEST_F(WorkerThreadPoolTest, RemoveTopicWorker) {
@@ -699,7 +723,7 @@ TEST_F(WorkerThreadPoolTest, GetTopicStatsNonexistentTopic) {
   EXPECT_EQ(stats.dropped, 0u);
 }
 
-TEST_F(WorkerThreadPoolTest, CreateTopicWorkerDuplicateName) {
+TEST_F(WorkerThreadPoolTest, CreateTopicWorkerDuplicateNameReusesExistingWorker) {
   auto handler =
     [](const std::string&, const std::string&, int64_t, const uint8_t*, size_t, uint32_t) {
       return true;
@@ -709,12 +733,15 @@ TEST_F(WorkerThreadPoolTest, CreateTopicWorkerDuplicateName) {
   EXPECT_TRUE(pool_->create_topic_worker("/duplicate", handler));
   EXPECT_EQ(pool_->topic_count(), 1);
 
-  // Second creation with same name should fail
-  EXPECT_FALSE(pool_->create_topic_worker("/duplicate", handler));
+  // Re-registering the same topic reuses the resident worker.
+  EXPECT_TRUE(pool_->create_topic_worker("/duplicate", handler));
   EXPECT_EQ(pool_->topic_count(), 1);
 
-  // Third attempt should also fail
-  EXPECT_FALSE(pool_->create_topic_worker("/duplicate", handler));
+  pool_->start();
+  pool_->stop();
+
+  // A later session can register the same topic again.
+  EXPECT_TRUE(pool_->create_topic_worker("/duplicate", handler));
   EXPECT_EQ(pool_->topic_count(), 1);
 }
 
