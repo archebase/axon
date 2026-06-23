@@ -115,6 +115,7 @@ TEST_F(UploadObservabilityTest, BuildsStatusForAllUploadStatesAndRedactsSecrets)
   EXPECT_EQ(status["failed_count"], 1);
   EXPECT_EQ(status["status_counts"]["completed"], 1);
   EXPECT_EQ(status["status_counts"]["skipped"], 1);
+  EXPECT_EQ(find_upload(status["uploads"], "task_completed"), nullptr);
   EXPECT_EQ(status["progress"]["current_bytes_per_sec"], 2048);
   EXPECT_EQ(status["progress"]["throttle"]["enabled"], true);
   EXPECT_EQ(status["progress"]["throttle"]["active"], true);
