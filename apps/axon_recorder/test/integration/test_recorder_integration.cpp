@@ -719,6 +719,49 @@ TEST_F(AxonRecorderIntegrationTest, ReadyTopicEditsFreezeWhenRecordingStarts) {
   recorder.stop_http_server();
 }
 
+TEST_F(AxonRecorderIntegrationTest, ReusesResidentTopicWorkersAcrossRecordingSessions) {
+#ifndef AXON_RECORDER_MOCK_MIDDLEWARE_PATH
+  GTEST_SKIP() << "CMake-built mock middleware plugin path is not available";
+#endif
+
+  AxonRecorder recorder;
+  config_.subscriptions.clear();
+  config_.subscriptions.push_back({"/test/reused_topic", "std_msgs/String"});
+
+  ASSERT_TRUE(recorder.initialize(config_)) << recorder.get_last_error();
+
+  const uint16_t port = find_free_port_pair();
+  ASSERT_TRUE(recorder.start_http_server("127.0.0.1", port)) << recorder.get_last_error();
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+  for (const auto& task_id : {"resident_session_one", "resident_session_two"}) {
+    auto config_response = send_http_request(
+      port,
+      http::verb::post,
+      "/rpc/config",
+      {{"task_config", {{"task_id", task_id}, {"device_id", "robot_01"}}}}
+    );
+    ASSERT_EQ(config_response.result(), http::status::ok);
+    const auto config_body = parse_response_json(config_response);
+    ASSERT_TRUE(config_body.value("success", false)) << config_response.body();
+
+    auto begin_response =
+      send_http_request(port, http::verb::post, "/rpc/begin", {{"task_id", task_id}});
+    ASSERT_EQ(begin_response.result(), http::status::ok);
+    const auto begin_body = parse_response_json(begin_response);
+    ASSERT_TRUE(begin_body.value("success", false)) << begin_response.body();
+    EXPECT_EQ("recording", begin_body["data"].value("state", std::string{}));
+
+    auto finish_response =
+      send_http_request(port, http::verb::post, "/rpc/finish", {{"task_id", task_id}});
+    ASSERT_EQ(finish_response.result(), http::status::ok);
+    const auto finish_body = parse_response_json(finish_response);
+    ASSERT_TRUE(finish_body.value("success", false)) << finish_response.body();
+  }
+
+  recorder.stop_http_server();
+}
+
 TEST_F(AxonRecorderIntegrationTest, RegexSubscriptionsExpandFromMiddlewareDiscovery) {
 #ifndef AXON_RECORDER_MOCK_MIDDLEWARE_PATH
   GTEST_SKIP() << "CMake-built mock middleware plugin path is not available";

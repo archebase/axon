@@ -72,8 +72,15 @@ bool WorkerThreadPool::create_topic_worker(
   // Check if topic already exists
   auto it = topic_contexts_.find(topic);
   if (it != topic_contexts_.end()) {
-    AXON_LOG_DEBUG("Topic worker already exists" << axon::logging::kv("topic", topic));
-    return false;
+    auto& context = it->second;
+    if (!context) {
+      return false;
+    }
+    context->handler = std::move(handler);
+    context->latency_handler = nullptr;
+    context->batch_config = batch;
+    AXON_LOG_DEBUG("Reusing topic worker" << axon::logging::kv("topic", topic));
+    return true;
   }
 
   // Create context using shared_ptr
@@ -102,8 +109,15 @@ bool WorkerThreadPool::create_topic_worker(
 
   auto it = topic_contexts_.find(topic);
   if (it != topic_contexts_.end()) {
-    AXON_LOG_DEBUG("Topic worker already exists" << axon::logging::kv("topic", topic));
-    return false;
+    auto& context = it->second;
+    if (!context) {
+      return false;
+    }
+    context->handler = nullptr;
+    context->latency_handler = std::move(handler);
+    context->batch_config = batch;
+    AXON_LOG_DEBUG("Reusing topic worker" << axon::logging::kv("topic", topic));
+    return true;
   }
 
   auto context = std::make_shared<TopicContext>();

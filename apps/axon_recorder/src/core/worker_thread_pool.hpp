@@ -317,7 +317,7 @@ public:
    * @param topic Topic name
    * @param handler Message handler callback
    * @param batch Batching configuration (default: immediate dispatch)
-   * @return true if queue was created successfully
+   * @return true if queue was created or an existing resident worker was updated
    */
   bool create_topic_worker(
     const std::string& topic, MessageHandler handler, BatchConfig batch = BatchConfig{}
@@ -329,7 +329,7 @@ public:
    * @param topic Topic name
    * @param handler Latency message handler callback
    * @param batch Batching configuration (default: immediate dispatch)
-   * @return true if queue was created successfully
+   * @return true if queue was created or an existing resident worker was updated
    */
   bool create_topic_worker(
     const std::string& topic, LatencyMessageHandler handler, BatchConfig batch = BatchConfig{}
