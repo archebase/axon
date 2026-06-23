@@ -74,12 +74,30 @@ bool WorkerThreadPool::create_topic_worker(
   if (it != topic_contexts_.end()) {
     auto& context = it->second;
     if (!context) {
+      AXON_LOG_ERROR(
+        "Cannot reuse null topic worker context"
+        << axon::logging::kv("topic", topic)
+        << axon::logging::kv("topic_count", topic_contexts_.size())
+      );
       return false;
     }
+    const size_t queue_depth = context->queue ? context->queue->size() : 0;
+    const size_t queue_capacity = context->queue ? context->queue->capacity() : 0;
+    AXON_LOG_INFO(
+      "Reusing resident topic worker"
+      << axon::logging::kv("topic", topic) << axon::logging::kv("handler_type", "message")
+      << axon::logging::kv("pool_running", running_.load(std::memory_order_acquire))
+      << axon::logging::kv("worker_running", context->running.load(std::memory_order_acquire))
+      << axon::logging::kv("worker_joinable", context->worker_thread.joinable())
+      << axon::logging::kv("queue_depth", queue_depth)
+      << axon::logging::kv("queue_capacity", queue_capacity)
+      << axon::logging::kv("topic_count", topic_contexts_.size())
+      << axon::logging::kv("batch_size", batch.batch_size)
+      << axon::logging::kv("flush_interval_ms", batch.flush_interval_ms)
+    );
     context->handler = std::move(handler);
     context->latency_handler = nullptr;
     context->batch_config = batch;
-    AXON_LOG_DEBUG("Reusing topic worker" << axon::logging::kv("topic", topic));
     return true;
   }
 
@@ -98,6 +116,17 @@ bool WorkerThreadPool::create_topic_worker(
   }
 
   topic_contexts_[topic] = context;
+  AXON_LOG_INFO(
+    "Created topic worker"
+    << axon::logging::kv("topic", topic) << axon::logging::kv("handler_type", "message")
+    << axon::logging::kv("pool_running", running_.load(std::memory_order_acquire))
+    << axon::logging::kv("worker_running", context->running.load(std::memory_order_acquire))
+    << axon::logging::kv("worker_joinable", context->worker_thread.joinable())
+    << axon::logging::kv("queue_capacity", context->queue ? context->queue->capacity() : 0)
+    << axon::logging::kv("topic_count", topic_contexts_.size())
+    << axon::logging::kv("batch_size", batch.batch_size)
+    << axon::logging::kv("flush_interval_ms", batch.flush_interval_ms)
+  );
   return true;
 }
 
@@ -111,12 +140,30 @@ bool WorkerThreadPool::create_topic_worker(
   if (it != topic_contexts_.end()) {
     auto& context = it->second;
     if (!context) {
+      AXON_LOG_ERROR(
+        "Cannot reuse null topic worker context"
+        << axon::logging::kv("topic", topic)
+        << axon::logging::kv("topic_count", topic_contexts_.size())
+      );
       return false;
     }
+    const size_t queue_depth = context->queue ? context->queue->size() : 0;
+    const size_t queue_capacity = context->queue ? context->queue->capacity() : 0;
+    AXON_LOG_INFO(
+      "Reusing resident topic worker"
+      << axon::logging::kv("topic", topic) << axon::logging::kv("handler_type", "latency")
+      << axon::logging::kv("pool_running", running_.load(std::memory_order_acquire))
+      << axon::logging::kv("worker_running", context->running.load(std::memory_order_acquire))
+      << axon::logging::kv("worker_joinable", context->worker_thread.joinable())
+      << axon::logging::kv("queue_depth", queue_depth)
+      << axon::logging::kv("queue_capacity", queue_capacity)
+      << axon::logging::kv("topic_count", topic_contexts_.size())
+      << axon::logging::kv("batch_size", batch.batch_size)
+      << axon::logging::kv("flush_interval_ms", batch.flush_interval_ms)
+    );
     context->handler = nullptr;
     context->latency_handler = std::move(handler);
     context->batch_config = batch;
-    AXON_LOG_DEBUG("Reusing topic worker" << axon::logging::kv("topic", topic));
     return true;
   }
 
@@ -132,6 +179,17 @@ bool WorkerThreadPool::create_topic_worker(
   }
 
   topic_contexts_[topic] = context;
+  AXON_LOG_INFO(
+    "Created topic worker"
+    << axon::logging::kv("topic", topic) << axon::logging::kv("handler_type", "latency")
+    << axon::logging::kv("pool_running", running_.load(std::memory_order_acquire))
+    << axon::logging::kv("worker_running", context->running.load(std::memory_order_acquire))
+    << axon::logging::kv("worker_joinable", context->worker_thread.joinable())
+    << axon::logging::kv("queue_capacity", context->queue ? context->queue->capacity() : 0)
+    << axon::logging::kv("topic_count", topic_contexts_.size())
+    << axon::logging::kv("batch_size", batch.batch_size)
+    << axon::logging::kv("flush_interval_ms", batch.flush_interval_ms)
+  );
   return true;
 }
 
@@ -206,6 +264,10 @@ void WorkerThreadPool::start() {
   // Prevent concurrent start
   bool expected = false;
   if (!running_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    AXON_LOG_WARN(
+      "Worker thread pool start ignored because it is already running"
+      << axon::logging::kv("topic_count", topic_count())
+    );
     return;  // Already running
   }
 
@@ -220,15 +282,34 @@ void WorkerThreadPool::start() {
   }
 
   std::unique_lock<std::shared_mutex> lock(contexts_mutex_);
+  AXON_LOG_INFO(
+    "Starting worker thread pool"
+    << axon::logging::kv("topic_count", topic_contexts_.size())
+    << axon::logging::kv("writer_batching", config_.use_writer_batching)
+    << axon::logging::kv("writer_running", writer_running_.load(std::memory_order_acquire))
+  );
 
   for (auto& [topic, context] : topic_contexts_) {
     if (context->running.load(std::memory_order_acquire)) {
+      AXON_LOG_WARN(
+        "Topic worker already running during pool start"
+        << axon::logging::kv("topic", topic)
+        << axon::logging::kv("worker_joinable", context->worker_thread.joinable())
+      );
       continue;
     }
 
     context->running.store(true, std::memory_order_release);
     // Pass shared_ptr to worker thread to prevent use-after-free
     context->worker_thread = std::thread(&WorkerThreadPool::worker_thread_func, this, context);
+    AXON_LOG_INFO(
+      "Topic worker started"
+      << axon::logging::kv("topic", topic)
+      << axon::logging::kv("queue_depth", context->queue ? context->queue->size() : 0)
+      << axon::logging::kv("queue_capacity", context->queue ? context->queue->capacity() : 0)
+      << axon::logging::kv("batch_size", context->batch_config.batch_size)
+      << axon::logging::kv("flush_interval_ms", context->batch_config.flush_interval_ms)
+    );
   }
 }
 
@@ -236,10 +317,18 @@ void WorkerThreadPool::stop() {
   // Prevent concurrent stop calls using atomic flag
   bool expected = false;
   if (!stopping_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    AXON_LOG_WARN(
+      "Worker thread pool stop ignored because another stop is in progress"
+      << axon::logging::kv("running", running_.load(std::memory_order_acquire))
+    );
     return;  // Another thread is already stopping
   }
 
   if (!running_.load(std::memory_order_acquire)) {
+    AXON_LOG_INFO(
+      "Worker thread pool stop ignored because it is not running"
+      << axon::logging::kv("topic_count", topic_count())
+    );
     stopping_.store(false, std::memory_order_release);
     return;
   }
@@ -251,8 +340,21 @@ void WorkerThreadPool::stop() {
   {
     std::unique_lock<std::shared_mutex> lock(contexts_mutex_);
     contexts_to_join.reserve(topic_contexts_.size());
+    AXON_LOG_INFO(
+      "Stopping worker thread pool"
+      << axon::logging::kv("topic_count", topic_contexts_.size())
+      << axon::logging::kv("writer_running", writer_running_.load(std::memory_order_acquire))
+    );
 
     for (auto& [topic, context] : topic_contexts_) {
+      AXON_LOG_INFO(
+        "Stopping topic worker"
+        << axon::logging::kv("topic", topic)
+        << axon::logging::kv("worker_running", context->running.load(std::memory_order_acquire))
+        << axon::logging::kv("worker_joinable", context->worker_thread.joinable())
+        << axon::logging::kv("queue_depth", context->queue ? context->queue->size() : 0)
+        << axon::logging::kv("queue_capacity", context->queue ? context->queue->capacity() : 0)
+      );
       context->running.store(false, std::memory_order_release);
       contexts_to_join.push_back(context);
     }
@@ -269,6 +371,12 @@ void WorkerThreadPool::stop() {
   for (auto& context : contexts_to_join) {
     if (context->worker_thread.joinable()) {
       context->worker_thread.join();
+      AXON_LOG_INFO(
+        "Topic worker joined" << axon::logging::kv("topic", context->topic_name)
+                              << axon::logging::kv(
+                                   "queue_depth", context->queue ? context->queue->size() : 0
+                                 )
+      );
     }
   }
 
@@ -281,6 +389,11 @@ void WorkerThreadPool::stop() {
   }
 
   stopping_.store(false, std::memory_order_release);
+  AXON_LOG_INFO(
+    "Worker thread pool stopped"
+    << axon::logging::kv("topic_count", topic_count())
+    << axon::logging::kv("writer_running", writer_running_.load(std::memory_order_acquire))
+  );
 }
 
 size_t WorkerThreadPool::drain_remaining_sync() {
