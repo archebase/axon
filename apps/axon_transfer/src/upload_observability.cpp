@@ -242,7 +242,6 @@ nlohmann::json build_upload_observability_status(
   append_records(uploads, active_records);
   append_records(uploads, retry_wait_records);
   append_records(uploads, waiting_ack_records);
-  append_records(uploads, completed_records);
   append_records(uploads, skipped_records);
   append_records(uploads, failed_records);
 
