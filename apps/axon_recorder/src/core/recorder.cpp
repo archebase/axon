@@ -1433,6 +1433,27 @@ bool AxonRecorder::start() {
   }
   current_session_subscriptions_ = std::move(*session_subscriptions);
   current_session_subscriptions_initialized_ = true;
+  AXON_LOG_INFO(
+    "Session subscriptions frozen"
+    << axon::logging::kv(
+         "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+       )
+    << axon::logging::kv("subscription_count", current_session_subscriptions_.size())
+    << axon::logging::kv("worker_topic_count", worker_pool_ ? worker_pool_->topic_count() : 0)
+  );
+  for (const auto& sub : current_session_subscriptions_) {
+    AXON_LOG_INFO(
+      "Session subscription"
+      << axon::logging::kv("task_id", task_config_.has_value() ? task_config_->task_id : "")
+      << axon::logging::kv("topic", sub.topic_name)
+      << axon::logging::kv("message_type", sub.message_type)
+      << axon::logging::kv("required", sub.required)
+      << axon::logging::kv("qos_depth", sub.qos_depth)
+      << axon::logging::kv("batch_size", sub.batch_size)
+      << axon::logging::kv("flush_interval_ms", sub.flush_interval_ms)
+      << axon::logging::kv("depth_compression", sub.depth_compression.enabled)
+    );
+  }
 
   // Set task config after resolving the session topic set so metadata and
   // callbacks describe the frozen topics that this recording will use.
@@ -1442,6 +1463,14 @@ bool AxonRecorder::start() {
 
   // Register topics with MCAP and create topic workers
   if (!register_topics()) {
+    AXON_LOG_ERROR(
+      "Topic registration failed before recorder start"
+      << axon::logging::kv(
+           "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+         )
+      << axon::logging::kv("detail", get_last_error())
+      << axon::logging::kv("worker_topic_count", worker_pool_ ? worker_pool_->topic_count() : 0)
+    );
     set_error_helper("Failed to register topics");
     state_manager_.transition_to(RecorderState::IDLE, error_msg);
     current_session_subscriptions_.clear();
@@ -1452,6 +1481,14 @@ bool AxonRecorder::start() {
 
   // Setup subscriptions via plugin
   if (!setup_subscriptions()) {
+    AXON_LOG_ERROR(
+      "Plugin subscription setup failed before recorder start"
+      << axon::logging::kv(
+           "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+         )
+      << axon::logging::kv("detail", get_last_error())
+      << axon::logging::kv("worker_topic_count", worker_pool_ ? worker_pool_->topic_count() : 0)
+    );
     set_error_helper("Failed to setup subscriptions: " + get_last_error());
     state_manager_.transition_to(RecorderState::IDLE, error_msg);
     current_session_subscriptions_.clear();
@@ -1464,14 +1501,36 @@ bool AxonRecorder::start() {
   // already be receiving middleware traffic, but callbacks are gated by state
   // and will not enqueue until the transition below succeeds.
   worker_pool_->start();
+  AXON_LOG_INFO(
+    "Worker pool start requested for recording session"
+    << axon::logging::kv(
+         "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+       )
+    << axon::logging::kv("worker_topic_count", worker_pool_->topic_count())
+    << axon::logging::kv("worker_running", worker_pool_->is_running())
+  );
 
   // Start all middleware plugins (ROS + UDP, etc.) in config load order
   for (const auto& name : plugin_startup_order_) {
     const auto* pd = plugin_loader_.get_descriptor(name);
     auto* plugin = plugin_loader_.get_plugin(name);
     if (plugin && plugin->running) {
+      AXON_LOG_INFO(
+        "Plugin already running for recording session"
+        << axon::logging::kv("plugin", name)
+        << axon::logging::kv(
+             "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+           )
+      );
       continue;
     }
+    AXON_LOG_INFO(
+      "Starting plugin for recording session"
+      << axon::logging::kv("plugin", name)
+      << axon::logging::kv(
+           "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+         )
+    );
     AxonStatus st = pd->vtable->start();
     if (st != AXON_SUCCESS) {
       set_error_helper(std::string("Plugin start failed (") + name + "): " + status_to_string(st));
@@ -1485,6 +1544,13 @@ bool AxonRecorder::start() {
     if (plugin) {
       plugin->running = true;
     }
+    AXON_LOG_INFO(
+      "Plugin started for recording session"
+      << axon::logging::kv("plugin", name)
+      << axon::logging::kv(
+           "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+         )
+    );
   }
 
   // Transition from READY to RECORDING after subscribers and workers are ready.
@@ -1517,10 +1583,25 @@ bool AxonRecorder::start() {
 
 void AxonRecorder::stop() {
   if (!running_.load()) {
+    AXON_LOG_INFO(
+      "Recorder stop ignored because recorder is not running"
+      << axon::logging::kv("state", get_state_string())
+      << axon::logging::kv(
+           "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+         )
+    );
     return;
   }
 
-  AXON_LOG_INFO("Recorder stop requested");
+  AXON_LOG_INFO(
+    "Recorder stop requested"
+    << axon::logging::kv("state", get_state_string())
+    << axon::logging::kv(
+         "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+       )
+    << axon::logging::kv("active_subscription_count", active_subscriptions().size())
+    << axon::logging::kv("worker_topic_count", worker_pool_ ? worker_pool_->topic_count() : 0)
+  );
 
   std::string error_msg;
 
@@ -1559,7 +1640,11 @@ void AxonRecorder::stop() {
   if (worker_pool_) {
     AXON_LOG_INFO("Stopping worker thread pool");
     worker_pool_->stop();
-    AXON_LOG_INFO("Worker thread pool stopped");
+    AXON_LOG_INFO(
+      "Worker thread pool stopped in recorder stop"
+      << axon::logging::kv("worker_topic_count", worker_pool_->topic_count())
+      << axon::logging::kv("worker_running", worker_pool_->is_running())
+    );
   }
 
   // 3. Defense-in-depth: synchronously drain any residual items that
@@ -1625,6 +1710,10 @@ void AxonRecorder::stop() {
   }
   current_session_subscriptions_.clear();
   current_session_subscriptions_initialized_ = false;
+  AXON_LOG_INFO(
+    "Session subscriptions cleared after recording stop"
+    << axon::logging::kv("worker_topic_count", worker_pool_ ? worker_pool_->topic_count() : 0)
+  );
 
   // 5. Keep plugins loaded until AxonRecorder destruction.
 
@@ -3379,9 +3468,31 @@ bool AxonRecorder::register_topics() {
   get_ros_plugin_descriptor(&ros_mw_name);
 
   std::unordered_set<std::string> seen_subscription_keys;
+  AXON_LOG_INFO(
+    "Registering session topics"
+    << axon::logging::kv(
+         "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+       )
+    << axon::logging::kv("subscription_count", active_subscriptions().size())
+    << axon::logging::kv("ros_plugin", ros_mw_name)
+    << axon::logging::kv("worker_topic_count", worker_pool_ ? worker_pool_->topic_count() : 0)
+  );
 
   // Register schemas and channels for all subscriptions
   for (const auto& sub : active_subscriptions()) {
+    AXON_LOG_INFO(
+      "Registering topic" << axon::logging::kv(
+                               "task_id",
+                               task_config_.has_value() ? task_config_->task_id : std::string{}
+                             )
+                          << axon::logging::kv("topic", sub.topic_name)
+                          << axon::logging::kv("message_type", sub.message_type)
+                          << axon::logging::kv("required", sub.required)
+                          << axon::logging::kv("qos_depth", sub.qos_depth)
+                          << axon::logging::kv("batch_size", sub.batch_size)
+                          << axon::logging::kv("flush_interval_ms", sub.flush_interval_ms)
+    );
+
     std::string sub_key = sub.topic_name;
     sub_key.push_back('\0');
     sub_key += sub.message_type;
@@ -3419,12 +3530,26 @@ bool AxonRecorder::register_topics() {
       recording_session_->register_schema(sub.message_type, schema_encoding, schema_definition);
 
     if (schema_id == 0) {
+      AXON_LOG_ERROR(
+        "Schema registration failed"
+        << axon::logging::kv("topic", sub.topic_name)
+        << axon::logging::kv("message_type", sub.message_type)
+        << axon::logging::kv("schema_encoding", schema_encoding)
+        << axon::logging::kv("detail", recording_session_->get_last_error())
+      );
       set_error_helper(
         "Failed to register schema for: " + sub.message_type + " - " +
         recording_session_->get_last_error()
       );
       return false;
     }
+    AXON_LOG_INFO(
+      "Schema registered" << axon::logging::kv("topic", sub.topic_name)
+                          << axon::logging::kv("message_type", sub.message_type)
+                          << axon::logging::kv("schema_encoding", schema_encoding)
+                          << axon::logging::kv("schema_id", schema_id)
+                          << axon::logging::kv("schema_definition_bytes", schema_definition.size())
+    );
 
     std::unordered_map<std::string, std::string> ch_meta;
     if (is_json_type) {
@@ -3442,12 +3567,27 @@ bool AxonRecorder::register_topics() {
     );
 
     if (channel_id == 0) {
+      AXON_LOG_ERROR(
+        "Channel registration failed"
+        << axon::logging::kv("topic", sub.topic_name)
+        << axon::logging::kv("message_type", sub.message_type)
+        << axon::logging::kv("channel_encoding", channel_encoding)
+        << axon::logging::kv("schema_id", schema_id)
+        << axon::logging::kv("detail", recording_session_->get_last_error())
+      );
       set_error_helper(
         "Failed to register channel for: " + sub.topic_name + " - " +
         recording_session_->get_last_error()
       );
       return false;
     }
+    AXON_LOG_INFO(
+      "Channel registered" << axon::logging::kv("topic", sub.topic_name)
+                           << axon::logging::kv("message_type", sub.message_type)
+                           << axon::logging::kv("channel_encoding", channel_encoding)
+                           << axon::logging::kv("schema_id", schema_id)
+                           << axon::logging::kv("channel_id", channel_id)
+    );
 
     // Create topic worker in the pool with latency tracking
     WorkerThreadPool::LatencyMessageHandler handler = [this](
@@ -3482,12 +3622,34 @@ bool AxonRecorder::register_topics() {
     batch_cfg.batch_size = sub.batch_size;
     batch_cfg.flush_interval_ms = sub.flush_interval_ms;
 
+    const size_t worker_count_before = worker_pool_ ? worker_pool_->topic_count() : 0;
     if (!worker_pool_->create_topic_worker(sub.topic_name, handler, batch_cfg)) {
+      AXON_LOG_ERROR(
+        "Topic worker registration failed"
+        << axon::logging::kv("topic", sub.topic_name)
+        << axon::logging::kv("message_type", sub.message_type)
+        << axon::logging::kv("worker_count_before", worker_count_before)
+        << axon::logging::kv("worker_count_after", worker_pool_ ? worker_pool_->topic_count() : 0)
+      );
       set_error_helper("Failed to create worker for topic: " + sub.topic_name);
       return false;
     }
+    AXON_LOG_INFO(
+      "Topic worker registered"
+      << axon::logging::kv("topic", sub.topic_name)
+      << axon::logging::kv("message_type", sub.message_type)
+      << axon::logging::kv("worker_count_before", worker_count_before)
+      << axon::logging::kv("worker_count_after", worker_pool_ ? worker_pool_->topic_count() : 0)
+    );
   }
 
+  AXON_LOG_INFO(
+    "Session topics registered"
+    << axon::logging::kv(
+         "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+       )
+    << axon::logging::kv("worker_topic_count", worker_pool_ ? worker_pool_->topic_count() : 0)
+  );
   return true;
 }
 
@@ -3510,6 +3672,15 @@ bool AxonRecorder::setup_subscriptions() {
       need_ros = true;
     }
   }
+  AXON_LOG_INFO(
+    "Setting up plugin subscriptions"
+    << axon::logging::kv(
+         "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+       )
+    << axon::logging::kv("subscription_count", active_subscriptions().size())
+    << axon::logging::kv("need_ros", need_ros) << axon::logging::kv("need_udp", need_udp)
+    << axon::logging::kv("ros_plugin", ros_plugin_name)
+  );
 
   if (need_ros) {
     if (!ros_descriptor || !ros_descriptor->vtable || !ros_descriptor->vtable->subscribe) {
@@ -3534,6 +3705,15 @@ bool AxonRecorder::setup_subscriptions() {
       }
 
       std::string options_json = subscription_options_json(sub).dump();
+      AXON_LOG_INFO(
+        "Subscribing ROS topic" << axon::logging::kv("plugin", ros_plugin_name)
+                                << axon::logging::kv("topic", sub.topic_name)
+                                << axon::logging::kv("message_type", sub.message_type)
+                                << axon::logging::kv("options", options_json)
+                                << axon::logging::kv(
+                                     "using_subscribe_v2", ros_subscribe_v2 != nullptr
+                                   )
+      );
 
       AxonStatus status = AXON_ERROR_INTERNAL;
       if (ros_subscribe_v2 != nullptr) {
@@ -3555,12 +3735,23 @@ bool AxonRecorder::setup_subscriptions() {
       }
 
       if (status != AXON_SUCCESS) {
+        AXON_LOG_ERROR(
+          "ROS topic subscription failed" << axon::logging::kv("plugin", ros_plugin_name)
+                                          << axon::logging::kv("topic", sub.topic_name)
+                                          << axon::logging::kv("message_type", sub.message_type)
+                                          << axon::logging::kv("status", status_to_string(status))
+        );
         set_error_helper(
           "Failed to subscribe to " + sub.topic_name + " (" + sub.message_type +
           "): " + status_to_string(status)
         );
         return false;
       }
+      AXON_LOG_INFO(
+        "ROS topic subscribed" << axon::logging::kv("plugin", ros_plugin_name)
+                               << axon::logging::kv("topic", sub.topic_name)
+                               << axon::logging::kv("message_type", sub.message_type)
+      );
     }
   }
 
@@ -3593,11 +3784,27 @@ bool AxonRecorder::setup_subscriptions() {
       this
     );
     if (ustatus != AXON_SUCCESS) {
+      AXON_LOG_ERROR(
+        "UDP subscription failed" << axon::logging::kv("topic", first_udp->topic_name)
+                                  << axon::logging::kv("message_type", first_udp->message_type)
+                                  << axon::logging::kv("status", status_to_string(ustatus))
+      );
       set_error_helper(std::string("UDP plugin subscribe failed: ") + status_to_string(ustatus));
       return false;
     }
+    AXON_LOG_INFO(
+      "UDP subscription configured" << axon::logging::kv("topic", first_udp->topic_name)
+                                    << axon::logging::kv("message_type", first_udp->message_type)
+    );
   }
 
+  AXON_LOG_INFO(
+    "Plugin subscriptions set up"
+    << axon::logging::kv(
+         "task_id", task_config_.has_value() ? task_config_->task_id : std::string{}
+       )
+    << axon::logging::kv("subscription_count", active_subscriptions().size())
+  );
   return true;
 }
 
