@@ -57,22 +57,29 @@ public:
   );
 
 private:
+  struct DepthImageData {
+    std::vector<uint8_t> data;
+    size_t width = 0;
+    size_t height = 0;
+    uint64_t stamp_ns = 0;
+    std::string frame_id;
+  };
+
   DepthCompressionConfig config_;
   axon::depth::DepthCompressor compressor_;
 
   /**
    * @brief Extract depth data from ROS Image message
-   * @return Tuple of depth data pointer, width, height
+   * @return Decoded depth image payload and original header fields
    */
-  std::tuple<const uint8_t*, size_t, size_t> extract_depth_data(
-    const std::vector<uint8_t>& image_msg
-  );
+  DepthImageData extract_depth_data(const std::vector<uint8_t>& image_msg);
 
   /**
    * @brief Build CompressedImage message
    */
   std::vector<uint8_t> build_compressed_image_msg(
-    const std::string& format, const std::vector<uint8_t>& compressed_data, uint64_t timestamp_ns
+    const std::string& format, const std::vector<uint8_t>& compressed_data,
+    uint64_t header_stamp_ns, const std::string& frame_id
   );
 };
 

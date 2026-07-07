@@ -108,6 +108,7 @@ set(_axon_ros2_rosidl_packages
     rosgraph_msgs
     statistics_msgs
     type_description_interfaces
+    sensor_msgs
 )
 foreach(_axon_ros2_pkg ${_axon_ros2_rosidl_packages})
     find_package(${_axon_ros2_pkg} QUIET)
@@ -133,6 +134,9 @@ unset(_axon_ros2_pkg)
 unset(_axon_ros2_rosidl_packages)
 
 find_package(rclcpp REQUIRED)
+if(AXON_ENABLE_DEPTH_COMPRESSION)
+    find_package(sensor_msgs REQUIRED)
+endif()
 find_package(Boost REQUIRED COMPONENTS system)
 
 # Find nlohmann/json
@@ -213,6 +217,23 @@ if(NOT TARGET axon_logging)
     endif()
 endif()
 
+# =============================================================================
+# Find axon_filters (for depth compression)
+# =============================================================================
+if(AXON_ENABLE_DEPTH_COMPRESSION AND NOT TARGET axon_filters)
+    if(DEFINED AXON_MIDDLEWARES_DIR AND EXISTS "${AXON_MIDDLEWARES_DIR}/filters/CMakeLists.txt")
+        add_subdirectory(
+            "${AXON_MIDDLEWARES_DIR}/filters"
+            "${CMAKE_CURRENT_BINARY_DIR}/axon_filters"
+        )
+    else()
+        message(
+            FATAL_ERROR
+            "axon_filters not found. Set AXON_MIDDLEWARES_DIR or disable AXON_ENABLE_DEPTH_COMPRESSION."
+        )
+    endif()
+endif()
+
 # ROS2 include directory
 set(ROS2_INCLUDE_DIR "${ROS2_DIR}/include")
 
@@ -276,7 +297,7 @@ target_link_libraries(
 
 # Link filters library for depth compression (conditional)
 if(AXON_ENABLE_DEPTH_COMPRESSION)
-    target_link_libraries(axon_ros2_plugin PRIVATE axon_filters)
+    target_link_libraries(axon_ros2_plugin PRIVATE axon_filters sensor_msgs::sensor_msgs)
 endif()
 
 # Export all symbols for dynamic loading

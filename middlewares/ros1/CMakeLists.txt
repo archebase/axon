@@ -161,6 +161,23 @@ if(NOT TARGET axon_logging)
     endif()
 endif()
 
+# =============================================================================
+# Find axon_filters (for depth compression)
+# =============================================================================
+if(AXON_ENABLE_DEPTH_COMPRESSION AND NOT TARGET axon_filters)
+    if(DEFINED AXON_MIDDLEWARES_DIR AND EXISTS "${AXON_MIDDLEWARES_DIR}/filters/CMakeLists.txt")
+        add_subdirectory(
+            "${AXON_MIDDLEWARES_DIR}/filters"
+            "${CMAKE_CURRENT_BINARY_DIR}/axon_filters"
+        )
+    else()
+        message(
+            FATAL_ERROR
+            "axon_filters not found. Set AXON_MIDDLEWARES_DIR or disable AXON_ENABLE_DEPTH_COMPRESSION."
+        )
+    endif()
+endif()
+
 # ROS1 include directory
 set(ROS1_INCLUDE_DIR "${ROS1_DIR}/include")
 

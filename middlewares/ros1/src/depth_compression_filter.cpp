@@ -9,6 +9,7 @@
 #include <sensor_msgs/Image.h>
 
 #include <cstring>
+#include <utility>
 
 namespace ros1_plugin {
 
@@ -39,16 +40,19 @@ void DepthCompressionFilter::filter_and_process(
 
   // Try to extract and compress depth image
   try {
-    auto [depth_data, width, height] = extract_depth_data(data);
+    auto depth_image = extract_depth_data(data);
 
-    if (depth_data != nullptr && width > 0 && height > 0) {
+    if (!depth_image.data.empty() && depth_image.width > 0 && depth_image.height > 0) {
       // Compress depth image
       std::vector<uint8_t> compressed_data;
-      if (compressor_.compress(depth_data, width, height, compressed_data)) {
+      if (compressor_.compress(
+            depth_image.data.data(), depth_image.width, depth_image.height, compressed_data
+          )) {
         // Build compressed image message
         std::string format = compressor_.get_compression_format();
-        std::vector<uint8_t> compressed_msg =
-          build_compressed_image_msg(format, compressed_data, timestamp);
+        std::vector<uint8_t> compressed_msg = build_compressed_image_msg(
+          format, compressed_data, depth_image.stamp_ns, depth_image.frame_id
+        );
 
         // Callback with processed message
         callback(topic, "sensor_msgs/CompressedImage", compressed_msg, timestamp);
@@ -63,13 +67,10 @@ void DepthCompressionFilter::filter_and_process(
   callback(topic, message_type, data, timestamp);
 }
 
-std::tuple<const uint8_t*, size_t, size_t> DepthCompressionFilter::extract_depth_data(
+DepthCompressionFilter::DepthImageData DepthCompressionFilter::extract_depth_data(
   const std::vector<uint8_t>& image_msg
 ) {
-  const uint8_t* data = nullptr;
-  size_t width = 0;
-  size_t height = 0;
-
+  DepthImageData result;
   // Use ROS1 deserialization
   try {
     sensor_msgs::Image image;
@@ -78,25 +79,29 @@ std::tuple<const uint8_t*, size_t, size_t> DepthCompressionFilter::extract_depth
 
     // Check if it's a 16UC1 depth image
     if (image.encoding == "16UC1") {
-      data = image.data.data();
-      width = image.width;
-      height = image.height;
+      result.data = std::move(image.data);
+      result.width = image.width;
+      result.height = image.height;
+      result.stamp_ns = static_cast<uint64_t>(image.header.stamp.toNSec());
+      result.frame_id = std::move(image.header.frame_id);
     }
   } catch (const std::exception& e) {
     // Deserialization failed
   }
 
-  return {data, width, height};
+  return result;
 }
 
 std::vector<uint8_t> DepthCompressionFilter::build_compressed_image_msg(
-  const std::string& format, const std::vector<uint8_t>& compressed_data, uint64_t timestamp
+  const std::string& format, const std::vector<uint8_t>& compressed_data, uint64_t header_stamp_ns,
+  const std::string& frame_id
 ) {
   // Use ROS1 serialization for CompressedImage
   sensor_msgs::CompressedImage compressed_msg;
 
   // Set header
-  compressed_msg.header.stamp.fromNSec(timestamp);
+  compressed_msg.header.stamp.fromNSec(header_stamp_ns);
+  compressed_msg.header.frame_id = frame_id;
   compressed_msg.format = format;
 
   // Set compressed data
